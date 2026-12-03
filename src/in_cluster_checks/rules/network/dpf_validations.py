@@ -26,7 +26,7 @@ class DpuBondLacpHealth(BondBase):
     supported_profiles = {"dpf"}
     unique_name = "dpu_bond_lacp_health"
     title = "Verify LACP bond health on DPU ports"
-    links = ["https://github.com/RedHatInsights/incluster-checks/wiki/" "DPF---LACP-bond-health-on-DPU-ports"]
+    links = ["https://redhat.atlassian.net/wiki/spaces/PDRIVE/pages/418516138"]
 
     def _parse_bond_info(self, bond_name: str) -> Dict:
         """Parse /proc/net/bonding/<bond> for LACP-specific fields.
@@ -134,18 +134,17 @@ class DpuBondLacpHealth(BondBase):
                 names = ", ".join(s["name"] for s in down_slaves)
                 all_issues.append(f"{bond_name}: slave(s) down: {names}")
 
+            agg_ids = set(s["aggregator_id"] for s in info["slaves"] if s["aggregator_id"])
             missing_agg = [s["name"] for s in info["slaves"] if not s["aggregator_id"]]
             if missing_agg:
                 all_issues.append(
                     f"{bond_name}: missing aggregator_id on slave(s): " f"{', '.join(missing_agg)}, LACP not negotiated"
                 )
-            else:
-                agg_ids = set(s["aggregator_id"] for s in info["slaves"])
-                if len(agg_ids) > 1:
-                    details = ", ".join(f"{s['name']}=agg{s['aggregator_id']}" for s in info["slaves"])
-                    all_issues.append(
-                        f"{bond_name}: slaves in different aggregators " f"({details}), LACP not fully negotiated"
-                    )
+            if len(agg_ids) > 1:
+                details = ", ".join(f"{s['name']}=agg{s['aggregator_id']}" for s in info["slaves"])
+                all_issues.append(
+                    f"{bond_name}: slaves in different aggregators " f"({details}), LACP not fully negotiated"
+                )
 
             churned: List[str] = []
             for s in info["slaves"]:
@@ -156,11 +155,9 @@ class DpuBondLacpHealth(BondBase):
             if churned:
                 all_issues.append(f"{bond_name}: LACP churn detected: {', '.join(churned)}")
 
-            if not down_slaves and not missing_agg and not churned:
-                agg_ids = set(s["aggregator_id"] for s in info["slaves"])
-                if len(agg_ids) == 1:
-                    slave_info = ", ".join(f"{s['name']} ({s['speed']})" for s in info["slaves"])
-                    all_passed.append(f"{bond_name}: LACP healthy, " f"{len(info['slaves'])} slaves UP ({slave_info})")
+            if not down_slaves and not missing_agg and not churned and len(agg_ids) == 1:
+                slave_info = ", ".join(f"{s['name']} ({s['speed']})" for s in info["slaves"])
+                all_passed.append(f"{bond_name}: LACP healthy, " f"{len(info['slaves'])} slaves UP ({slave_info})")
 
         if not all_issues and not all_passed:
             return RuleResult.skip("No LACP (802.3ad) bonds found")
@@ -178,8 +175,7 @@ class OvnGeneveTunnelLocalIp(Rule):
     """Verify OVN Geneve tunnel local_ip matches the node's Kubernetes InternalIP.
 
     OVN programs Geneve tunnels between nodes using each node's IP as the
-    local_ip in the tunnel options. If the node's IP changes (e.g.
-    during
+    local_ip in the tunnel options. If the node's IP changes (e.g. during
     interface migration) without a corresponding OVN restart, the tunnels
     retain the old local_ip, causing silent inter-node connectivity loss
     while the node remains Ready.
@@ -189,14 +185,15 @@ class OvnGeneveTunnelLocalIp(Rule):
     supported_profiles = {"dpf"}
     unique_name = "ovn_geneve_tunnel_local_ip"
     title = "Verify OVN Geneve tunnel local_ip matches node InternalIP"
-    links = ["https://github.com/RedHatInsights/incluster-checks/wiki/" "DPF---OVN-Geneve-tunnel-local_ip"]
+    links = ["https://redhat.atlassian.net/wiki/spaces/PDRIVE/pages/418482694"]
 
-    def _get_ovs_show(self) -> Optional[str]:
-        """Run ovs-vsctl show and return output, or None on failure."""
-        try:
-            return self.get_output_from_run_cmd(SafeCmdString("ovs-vsctl show"))
-        except Exception:
-            return None
+    def _get_ovs_show(self) -> str:
+        """Run ovs-vsctl show and return stdout.
+
+        Raises:
+            UnExpectedSystemOutput: If the command fails.
+        """
+        return self.get_output_from_run_cmd(SafeCmdString("ovs-vsctl show"))
 
     def _extract_geneve_local_ips(self, ovs_output: str) -> List[str]:
         """Extract local_ip values only from Geneve tunnel interface blocks.
@@ -223,39 +220,25 @@ class OvnGeneveTunnelLocalIp(Rule):
         return local_ips
 
     def is_prerequisite_fulfilled(self) -> PrerequisiteResult:
-        """Check if OVS has any Geneve tunnel interfaces."""
+        """Check if OVS has any Geneve tunnel interfaces.
+
+        Raises:
+            UnExpectedSystemOutput: If ovs-vsctl show fails (framework converts to SKIP).
+        """
         ovs_output = self._get_ovs_show()
-        if ovs_output is None:
-            return PrerequisiteResult.not_met("Cannot access OVS")
         if "geneve" not in ovs_output:
             return PrerequisiteResult.not_met("No Geneve tunnels configured")
         return PrerequisiteResult.met()
 
-    def _get_node_ip(self) -> Optional[str]:
-        """Get this node's primary IP from the nodeip-configuration file."""
-        try:
-            content = self.file_utils.read_file("/run/nodeip-configuration/primary-ip")
-            return content.strip() if content.strip() else None
-        except UnExpectedSystemOutput:
-            return None
-
     def run_rule(self) -> RuleResult:
         """Check that Geneve tunnel local_ip matches node InternalIP."""
         ovs_output = self._get_ovs_show()
-        if ovs_output is None:
-            raise UnExpectedSystemOutput(
-                ip=self.get_host_ip(),
-                cmd="ovs-vsctl show",
-                output="Failed to run ovs-vsctl show",
-            )
 
         local_ips = list(set(self._extract_geneve_local_ips(ovs_output)))
         if not local_ips:
             return RuleResult.skip("No Geneve local_ip found in OVS output")
 
-        node_ip = self._get_node_ip()
-        if not node_ip:
-            return RuleResult.skip("Cannot determine node primary IP")
+        node_ip = self.get_host_ip()
 
         if len(local_ips) > 1:
             return RuleResult.failed(
@@ -267,8 +250,8 @@ class OvnGeneveTunnelLocalIp(Rule):
         if geneve_local_ip != node_ip:
             return RuleResult.failed(
                 f"Geneve tunnel local_ip ({geneve_local_ip}) does not match "
-                f"node primary IP ({node_ip}). "
+                f"node InternalIP ({node_ip}). "
                 f"Inter-node pod connectivity may be broken."
             )
 
-        return RuleResult.passed(f"Geneve tunnel local_ip ({geneve_local_ip}) matches node primary IP")
+        return RuleResult.passed(f"Geneve tunnel local_ip ({geneve_local_ip}) matches node InternalIP")

@@ -1,7 +1,10 @@
 """Unit tests for DPF validation checks."""
 
+from unittest.mock import Mock
+
 import pytest
 
+from in_cluster_checks.core.exceptions import UnExpectedSystemOutput
 from in_cluster_checks.rules.network.dpf_validations import DpuBondLacpHealth, OvnGeneveTunnelLocalIp
 from tests.pytest_tools.test_operator_base import CmdOutput
 from tests.pytest_tools.test_rule_base import RuleScenarioParams, RuleTestBase
@@ -280,6 +283,18 @@ OVS_SHOW_NO_GENEVE = """Bridge br-ex
             type: internal
 """
 
+OVS_SHOW_GENEVE_NO_LOCAL_IP = """Bridge br-int
+    Port ovn-abc123-0
+        Interface ovn-abc123-0
+            type: geneve
+            options: {csum="true", key=flow, remote_ip="10.6.135.236"}
+"""
+
+
+def _ovs_show_fails():
+    """Mock for get_output_from_run_cmd raising UnExpectedSystemOutput like production."""
+    return Mock(side_effect=UnExpectedSystemOutput(ip="192.168.1.10", cmd="ovs-vsctl show", output=""))
+
 
 class TestOvnGeneveTunnelLocalIp(RuleTestBase):
     """Tests for OvnGeneveTunnelLocalIp validator."""
@@ -288,16 +303,17 @@ class TestOvnGeneveTunnelLocalIp(RuleTestBase):
 
     scenario_prerequisite_not_fulfilled = [
         RuleScenarioParams(
-            "ovs_not_accessible",
-            cmd_input_output_dict={
-                "ovs-vsctl show": CmdOutput("", return_code=1),
-            },
-        ),
-        RuleScenarioParams(
             "no_geneve_tunnels",
             cmd_input_output_dict={
                 "ovs-vsctl show": CmdOutput(OVS_SHOW_NO_GENEVE),
             },
+        ),
+    ]
+
+    scenario_prerequisite_unexpected_system_output = [
+        RuleScenarioParams(
+            "ovs_not_accessible",
+            tested_object_mock_dict={"get_output_from_run_cmd": _ovs_show_fails()},
         ),
     ]
 
@@ -315,8 +331,8 @@ class TestOvnGeneveTunnelLocalIp(RuleTestBase):
             scenario_title="local_ip_matches_node_ip",
             cmd_input_output_dict={
                 "ovs-vsctl show": CmdOutput(OVS_SHOW_WITH_GENEVE),
-                "cat /run/nodeip-configuration/primary-ip": CmdOutput("10.6.135.202"),
             },
+            tested_object_mock_dict={"get_host_ip": Mock(return_value="10.6.135.202")},
         ),
     ]
 
@@ -325,8 +341,8 @@ class TestOvnGeneveTunnelLocalIp(RuleTestBase):
             scenario_title="multiple_local_ips_inconsistent",
             cmd_input_output_dict={
                 "ovs-vsctl show": CmdOutput(OVS_SHOW_MULTI_LOCAL_IP),
-                "cat /run/nodeip-configuration/primary-ip": CmdOutput("10.6.135.202"),
             },
+            tested_object_mock_dict={"get_host_ip": Mock(return_value="10.6.135.202")},
             failed_msg=(
                 "Multiple different local_ip values in Geneve tunnels: ['10.6.135.1', '10.6.135.202']. "
                 "OVS configuration may be inconsistent."
@@ -336,11 +352,11 @@ class TestOvnGeneveTunnelLocalIp(RuleTestBase):
             scenario_title="local_ip_stale_after_ip_change",
             cmd_input_output_dict={
                 "ovs-vsctl show": CmdOutput(OVS_SHOW_STALE_LOCAL_IP),
-                "cat /run/nodeip-configuration/primary-ip": CmdOutput("10.6.156.21"),
             },
+            tested_object_mock_dict={"get_host_ip": Mock(return_value="10.6.156.21")},
             failed_msg=(
                 "Geneve tunnel local_ip (10.6.135.1) does not match "
-                "node primary IP (10.6.156.21). "
+                "node InternalIP (10.6.156.21). "
                 "Inter-node pod connectivity may be broken."
             ),
         ),
@@ -348,20 +364,18 @@ class TestOvnGeneveTunnelLocalIp(RuleTestBase):
 
     scenario_skip = [
         RuleScenarioParams(
-            scenario_title="cannot_determine_node_ip",
+            scenario_title="geneve_tunnel_without_local_ip",
             cmd_input_output_dict={
-                "ovs-vsctl show": CmdOutput(OVS_SHOW_WITH_GENEVE),
-                "cat /run/nodeip-configuration/primary-ip": CmdOutput("", return_code=1),
+                "ovs-vsctl show": CmdOutput(OVS_SHOW_GENEVE_NO_LOCAL_IP),
             },
+            tested_object_mock_dict={"get_host_ip": Mock(return_value="10.6.135.202")},
         ),
     ]
 
     scenario_unexpected_system_output = [
         RuleScenarioParams(
             scenario_title="ovs_fails_after_prerequisite_passed",
-            cmd_input_output_dict={
-                "ovs-vsctl show": CmdOutput("", return_code=1),
-            },
+            tested_object_mock_dict={"get_output_from_run_cmd": _ovs_show_fails()},
         ),
     ]
 
@@ -385,6 +399,14 @@ class TestOvnGeneveTunnelLocalIp(RuleTestBase):
         """Test that stale or inconsistent local_ip values are detected."""
         RuleTestBase.test_scenario_failed(self, scenario_params, tested_object)
 
+    @pytest.mark.parametrize("scenario_params", scenario_prerequisite_unexpected_system_output)
+    def test_prerequisite_unexpected_system_output(self, scenario_params, tested_object):
+        """Test that ovs-vsctl failure in the prerequisite raises UnExpectedSystemOutput."""
+        self._init_validation_object(tested_object, scenario_params)
+        with self._apply_patches(scenario_params, tested_object):
+            with pytest.raises(UnExpectedSystemOutput):
+                tested_object.is_prerequisite_fulfilled()
+
     @pytest.mark.parametrize("scenario_params", scenario_unexpected_system_output)
     def test_scenario_unexpected_system_output(self, scenario_params, tested_object):
         """Test that ovs-vsctl failure in run_rule raises UnExpectedSystemOutput."""
@@ -392,7 +414,7 @@ class TestOvnGeneveTunnelLocalIp(RuleTestBase):
 
     @pytest.mark.parametrize("scenario_params", scenario_skip)
     def test_scenario_skip_geneve(self, scenario_params, tested_object):
-        """Test that missing node IP results in SKIP."""
+        """Test that a Geneve tunnel without local_ip results in SKIP."""
         from in_cluster_checks.utils.enums import Status
 
         self._init_validation_object(tested_object, scenario_params)

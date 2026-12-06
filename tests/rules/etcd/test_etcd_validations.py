@@ -1,6 +1,6 @@
 """Tests for etcd validations."""
 
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -411,15 +411,30 @@ class TestEtcdWriteReadCycleCheck(RuleTestBase):
 class TestEtcdWalFsyncPerformanceCheck(RuleTestBase):
     tested_type = EtcdWalFsyncPerformanceCheck
 
-    # Metrics with 0.5% slow (under 1% threshold)
-    good_metrics = """etcd_disk_wal_fsync_duration_seconds_bucket{le="0.01"} 9950.0
+    # Sample 1: Initial baseline metrics
+    sample1_metrics = """etcd_disk_wal_fsync_duration_seconds_bucket{le="0.01"} 10000.0
 etcd_disk_wal_fsync_duration_seconds_bucket{le="+Inf"} 10000.0
 etcd_disk_wal_fsync_duration_seconds_count 10000.0"""
 
-    # Metrics with 5% slow (over 1% threshold)
-    slow_metrics = """etcd_disk_wal_fsync_duration_seconds_bucket{le="0.01"} 9500.0
-etcd_disk_wal_fsync_duration_seconds_bucket{le="+Inf"} 10000.0
-etcd_disk_wal_fsync_duration_seconds_count 10000.0"""
+    # Sample 2: Good performance - 500 total fsyncs, 0 slow (0% > 10ms)
+    sample2_good_metrics = """etcd_disk_wal_fsync_duration_seconds_bucket{le="0.01"} 10500.0
+etcd_disk_wal_fsync_duration_seconds_bucket{le="+Inf"} 10500.0
+etcd_disk_wal_fsync_duration_seconds_count 10500.0"""
+
+    # Sample 2: Slow performance WARNING - 500 total fsyncs, 15 slow (3% > 10ms, between 1-5%)
+    sample2_slow_metrics = """etcd_disk_wal_fsync_duration_seconds_bucket{le="0.01"} 10485.0
+etcd_disk_wal_fsync_duration_seconds_bucket{le="+Inf"} 10500.0
+etcd_disk_wal_fsync_duration_seconds_count 10500.0"""
+
+    # Sample 2: Critical performance FAILED - 500 total fsyncs, 50 slow (10% > 10ms, exceeds 5%)
+    sample2_critical_metrics = """etcd_disk_wal_fsync_duration_seconds_bucket{le="0.01"} 10450.0
+etcd_disk_wal_fsync_duration_seconds_bucket{le="+Inf"} 10500.0
+etcd_disk_wal_fsync_duration_seconds_count 10500.0"""
+
+    # Sample 2: Insufficient data - only 20 fsyncs (below MIN_FSYNC_THRESHOLD=50)
+    sample2_low_traffic = """etcd_disk_wal_fsync_duration_seconds_bucket{le="0.01"} 10020.0
+etcd_disk_wal_fsync_duration_seconds_bucket{le="+Inf"} 10020.0
+etcd_disk_wal_fsync_duration_seconds_count 10020.0"""
 
     scenario_passed = [
         RuleScenarioParams(
@@ -428,45 +443,131 @@ etcd_disk_wal_fsync_duration_seconds_count 10000.0"""
                 ("openshift-etcd", "etcd-master-0", "etcdctl member list -w=json"): CmdOutput(
                     '{"members": [{"name": "master-0", "clientURLs": ["https://10.0.0.1:2379"]}]}'
                 ),
-                (
-                    "openshift-etcd",
-                    "etcd-master-0",
-                    "curl --max-time 10 -s --key $ETCDCTL_KEY --cert $ETCDCTL_CERT --cacert $ETCDCTL_CACERT -XGET https://10.0.0.1:2379/metrics | grep etcd_disk_wal_fsync_duration_seconds",
-                ): CmdOutput(good_metrics),
             },
             tested_object_mock_dict={
                 "oc_api.get_pod_name": lambda ns, labels: "etcd-master-0",
+            },
+            library_mocks_dict={
+                "time.sleep": Mock(),
             },
         ),
     ]
 
     scenario_warning = [
         RuleScenarioParams(
-            "slow performance",
+            "slow performance (1-5% threshold)",
             rsh_cmd_output_dict={
                 ("openshift-etcd", "etcd-master-0", "etcdctl member list -w=json"): CmdOutput(
                     '{"members": [{"name": "master-0", "clientURLs": ["https://10.0.0.1:2379"]}]}'
                 ),
-                (
-                    "openshift-etcd",
-                    "etcd-master-0",
-                    "curl --max-time 10 -s --key $ETCDCTL_KEY --cert $ETCDCTL_CERT --cacert $ETCDCTL_CACERT -XGET https://10.0.0.1:2379/metrics | grep etcd_disk_wal_fsync_duration_seconds",
-                ): CmdOutput(slow_metrics),
             },
             tested_object_mock_dict={
                 "oc_api.get_pod_name": lambda ns, labels: "etcd-master-0",
             },
-            failed_msg="Etcd WAL fsync performance is slow on 1 endpoint(s):\n  - https://10.0.0.1:2379: 5.00% of fsync operations exceed 10ms threshold",
+            library_mocks_dict={
+                "time.sleep": Mock(),
+            },
+            failed_msg="Etcd WAL fsync performance is slow on 1 endpoint(s):\n  - https://10.0.0.1:2379: 3.00% of fsync operations exceed 10ms threshold (500 fsyncs sampled)",
         ),
     ]
 
+    scenario_failed = [
+        RuleScenarioParams(
+            "critical performance (>5% threshold)",
+            rsh_cmd_output_dict={
+                ("openshift-etcd", "etcd-master-0", "etcdctl member list -w=json"): CmdOutput(
+                    '{"members": [{"name": "master-0", "clientURLs": ["https://10.0.0.1:2379"]}]}'
+                ),
+            },
+            tested_object_mock_dict={
+                "oc_api.get_pod_name": lambda ns, labels: "etcd-master-0",
+            },
+            library_mocks_dict={
+                "time.sleep": Mock(),
+            },
+            failed_msg="Etcd WAL fsync performance is critically slow on 1 endpoint(s):\n  - https://10.0.0.1:2379: 10.00% of fsync operations exceed 10ms threshold (500 fsyncs sampled)",
+        ),
+    ]
+
+    scenario_info = [
+        RuleScenarioParams(
+            "insufficient fsync activity",
+            rsh_cmd_output_dict={
+                ("openshift-etcd", "etcd-master-0", "etcdctl member list -w=json"): CmdOutput(
+                    '{"members": [{"name": "master-0", "clientURLs": ["https://10.0.0.1:2379"]}]}'
+                ),
+            },
+            tested_object_mock_dict={
+                "oc_api.get_pod_name": lambda ns, labels: "etcd-master-0",
+            },
+            library_mocks_dict={
+                "time.sleep": Mock(),
+            },
+            info_msg="Insufficient fsync activity on 1 endpoint(s) during 30-second sampling window:\n  - https://10.0.0.1:2379: only 20 fsyncs (minimum 50 required)",
+        ),
+    ]
+
+    def _create_curl_mock(self, sample1, sample2):
+        """Create a mock function that returns different values on consecutive curl calls."""
+        curl_call_count = [0]  # Use list to allow mutation in nested function
+
+        def mock_rsh(namespace, pod, command, timeout=120):
+            # Handle etcdctl member list command
+            if "etcdctl member list" in str(command):
+                return (0, '{"members": [{"name": "master-0", "clientURLs": ["https://10.0.0.1:2379"]}]}', "")
+
+            # Handle curl metrics commands - return different values on consecutive calls
+            if "curl" in str(command) and "metrics" in str(command):
+                curl_call_count[0] += 1
+                if curl_call_count[0] == 1:
+                    return (0, sample1, "")
+                else:
+                    return (0, sample2, "")
+
+            # Default fallback
+            return (0, "", "")
+
+        return mock_rsh
+
     @pytest.mark.parametrize("scenario_params", scenario_passed)
     def test_scenario_passed(self, scenario_params, tested_object):
-        RuleTestBase.test_scenario_passed(self, scenario_params, tested_object)
+        with self._apply_patches(scenario_params, tested_object):
+            # Mock get_pod_name and run_rsh_cmd
+            tested_object.oc_api.get_pod_name = Mock(return_value="etcd-master-0")
+            tested_object.oc_api.run_rsh_cmd = self._create_curl_mock(self.sample1_metrics, self.sample2_good_metrics)
+            result = tested_object.run_rule()
+            assert result, f"Expected rule to pass, got: {result}"
+            assert result.status == "pass", f"Expected status 'pass', got '{result.status}': {result.message}"
 
     @pytest.mark.parametrize("scenario_params", scenario_warning)
     def test_scenario_warning(self, scenario_params, tested_object):
-        RuleTestBase.test_scenario_warning(self, scenario_params, tested_object)
+        with self._apply_patches(scenario_params, tested_object):
+            # Mock get_pod_name and run_rsh_cmd
+            tested_object.oc_api.get_pod_name = Mock(return_value="etcd-master-0")
+            tested_object.oc_api.run_rsh_cmd = self._create_curl_mock(self.sample1_metrics, self.sample2_slow_metrics)
+            result = tested_object.run_rule()
+            assert result.status == "warning", f"Expected status 'warning', got '{result.status}': {result.message}"
+            self._assert_message_match(result.message, scenario_params.failed_msg)
+
+    @pytest.mark.parametrize("scenario_params", scenario_failed)
+    def test_scenario_failed(self, scenario_params, tested_object):
+        with self._apply_patches(scenario_params, tested_object):
+            # Mock get_pod_name and run_rsh_cmd
+            tested_object.oc_api.get_pod_name = Mock(return_value="etcd-master-0")
+            tested_object.oc_api.run_rsh_cmd = self._create_curl_mock(self.sample1_metrics, self.sample2_critical_metrics)
+            result = tested_object.run_rule()
+            assert result.status == "fail", f"Expected status 'fail', got '{result.status}': {result.message}"
+            self._assert_message_match(result.message, scenario_params.failed_msg)
+
+    @pytest.mark.parametrize("scenario_params", scenario_info)
+    def test_scenario_info(self, scenario_params, tested_object):
+        with self._apply_patches(scenario_params, tested_object):
+            # Mock get_pod_name and run_rsh_cmd
+            tested_object.oc_api.get_pod_name = Mock(return_value="etcd-master-0")
+            tested_object.oc_api.run_rsh_cmd = self._create_curl_mock(self.sample1_metrics, self.sample2_low_traffic)
+            result = tested_object.run_rule()
+            assert result.status == "info", f"Expected status 'info', got '{result.status}': {result.message}"
+            self._assert_message_match(result.message, scenario_params.info_msg)
 
 
 # EtcdBackendCommitPerformanceCheck Tests
@@ -475,15 +576,30 @@ etcd_disk_wal_fsync_duration_seconds_count 10000.0"""
 class TestEtcdBackendCommitPerformanceCheck(RuleTestBase):
     tested_type = EtcdBackendCommitPerformanceCheck
 
-    # Metrics with 0.5% slow (under 1% threshold)
-    good_metrics = """etcd_disk_backend_commit_duration_seconds_bucket{le="0.032"} 9950.0
+    # Sample 1: Initial baseline metrics
+    sample1_metrics = """etcd_disk_backend_commit_duration_seconds_bucket{le="0.032"} 10000.0
 etcd_disk_backend_commit_duration_seconds_bucket{le="+Inf"} 10000.0
 etcd_disk_backend_commit_duration_seconds_count 10000.0"""
 
-    # Metrics with 3% slow (over 1% threshold)
-    slow_metrics = """etcd_disk_backend_commit_duration_seconds_bucket{le="0.032"} 9700.0
-etcd_disk_backend_commit_duration_seconds_bucket{le="+Inf"} 10000.0
-etcd_disk_backend_commit_duration_seconds_count 10000.0"""
+    # Sample 2: Good performance - 550 total commits, 0 slow (0% > 32ms)
+    sample2_good_metrics = """etcd_disk_backend_commit_duration_seconds_bucket{le="0.032"} 10550.0
+etcd_disk_backend_commit_duration_seconds_bucket{le="+Inf"} 10550.0
+etcd_disk_backend_commit_duration_seconds_count 10550.0"""
+
+    # Sample 2: Slow performance WARNING - 570 total commits, 20 slow (3.51% > 32ms, between 1-5%)
+    sample2_slow_metrics = """etcd_disk_backend_commit_duration_seconds_bucket{le="0.032"} 10550.0
+etcd_disk_backend_commit_duration_seconds_bucket{le="+Inf"} 10570.0
+etcd_disk_backend_commit_duration_seconds_count 10570.0"""
+
+    # Sample 2: Critical performance FAILED - 500 total commits, 50 slow (10% > 32ms, exceeds 5%)
+    sample2_critical_metrics = """etcd_disk_backend_commit_duration_seconds_bucket{le="0.032"} 10450.0
+etcd_disk_backend_commit_duration_seconds_bucket{le="+Inf"} 10500.0
+etcd_disk_backend_commit_duration_seconds_count 10500.0"""
+
+    # Sample 2: Insufficient data - only 30 commits (below MIN_COMMITS_THRESHOLD=50)
+    sample2_low_traffic = """etcd_disk_backend_commit_duration_seconds_bucket{le="0.032"} 10030.0
+etcd_disk_backend_commit_duration_seconds_bucket{le="+Inf"} 10030.0
+etcd_disk_backend_commit_duration_seconds_count 10030.0"""
 
     scenario_passed = [
         RuleScenarioParams(
@@ -492,42 +608,128 @@ etcd_disk_backend_commit_duration_seconds_count 10000.0"""
                 ("openshift-etcd", "etcd-master-0", "etcdctl member list -w=json"): CmdOutput(
                     '{"members": [{"name": "master-0", "clientURLs": ["https://10.0.0.1:2379"]}]}'
                 ),
-                (
-                    "openshift-etcd",
-                    "etcd-master-0",
-                    "curl --max-time 10 -s --key $ETCDCTL_KEY --cert $ETCDCTL_CERT --cacert $ETCDCTL_CACERT -XGET https://10.0.0.1:2379/metrics | grep etcd_disk_backend_commit_duration_seconds",
-                ): CmdOutput(good_metrics),
             },
             tested_object_mock_dict={
                 "oc_api.get_pod_name": lambda ns, labels: "etcd-master-0",
+            },
+            library_mocks_dict={
+                "time.sleep": Mock(),
             },
         ),
     ]
 
     scenario_warning = [
         RuleScenarioParams(
-            "slow performance",
+            "slow performance (1-5% threshold)",
             rsh_cmd_output_dict={
                 ("openshift-etcd", "etcd-master-0", "etcdctl member list -w=json"): CmdOutput(
                     '{"members": [{"name": "master-0", "clientURLs": ["https://10.0.0.1:2379"]}]}'
                 ),
-                (
-                    "openshift-etcd",
-                    "etcd-master-0",
-                    "curl --max-time 10 -s --key $ETCDCTL_KEY --cert $ETCDCTL_CERT --cacert $ETCDCTL_CACERT -XGET https://10.0.0.1:2379/metrics | grep etcd_disk_backend_commit_duration_seconds",
-                ): CmdOutput(slow_metrics),
             },
             tested_object_mock_dict={
                 "oc_api.get_pod_name": lambda ns, labels: "etcd-master-0",
             },
-            failed_msg="Etcd backend commit performance is slow on 1 endpoint(s):\n  - https://10.0.0.1:2379: 3.00% of commits exceed 32ms threshold",
+            library_mocks_dict={
+                "time.sleep": Mock(),
+            },
+            failed_msg="Etcd backend commit performance is slow on 1 endpoint(s):\n  - https://10.0.0.1:2379: 3.51% of commits exceed 32ms threshold (570 commits sampled)",
         ),
     ]
 
+    scenario_failed = [
+        RuleScenarioParams(
+            "critical performance (>5% threshold)",
+            rsh_cmd_output_dict={
+                ("openshift-etcd", "etcd-master-0", "etcdctl member list -w=json"): CmdOutput(
+                    '{"members": [{"name": "master-0", "clientURLs": ["https://10.0.0.1:2379"]}]}'
+                ),
+            },
+            tested_object_mock_dict={
+                "oc_api.get_pod_name": lambda ns, labels: "etcd-master-0",
+            },
+            library_mocks_dict={
+                "time.sleep": Mock(),
+            },
+            failed_msg="Etcd backend commit performance is critically slow on 1 endpoint(s):\n  - https://10.0.0.1:2379: 10.00% of commits exceed 32ms threshold (500 commits sampled)",
+        ),
+    ]
+
+    scenario_info = [
+        RuleScenarioParams(
+            "insufficient commit activity",
+            rsh_cmd_output_dict={
+                ("openshift-etcd", "etcd-master-0", "etcdctl member list -w=json"): CmdOutput(
+                    '{"members": [{"name": "master-0", "clientURLs": ["https://10.0.0.1:2379"]}]}'
+                ),
+            },
+            tested_object_mock_dict={
+                "oc_api.get_pod_name": lambda ns, labels: "etcd-master-0",
+            },
+            library_mocks_dict={
+                "time.sleep": Mock(),
+            },
+            info_msg="Insufficient commit activity on 1 endpoint(s) during 30-second sampling window:\n  - https://10.0.0.1:2379: only 30 commits (minimum 50 required)",
+        ),
+    ]
+
+    def _create_curl_mock(self, sample1, sample2):
+        """Create a mock function that returns different values on consecutive curl calls."""
+        curl_call_count = [0]  # Use list to allow mutation in nested function
+
+        def mock_rsh(namespace, pod, command, timeout=120):
+            # Handle etcdctl member list command
+            if "etcdctl member list" in str(command):
+                return (0, '{"members": [{"name": "master-0", "clientURLs": ["https://10.0.0.1:2379"]}]}', "")
+
+            # Handle curl metrics commands - return different values on consecutive calls
+            if "curl" in str(command) and "metrics" in str(command):
+                curl_call_count[0] += 1
+                if curl_call_count[0] == 1:
+                    return (0, sample1, "")
+                else:
+                    return (0, sample2, "")
+
+            # Default fallback
+            return (0, "", "")
+
+        return mock_rsh
+
     @pytest.mark.parametrize("scenario_params", scenario_passed)
     def test_scenario_passed(self, scenario_params, tested_object):
-        RuleTestBase.test_scenario_passed(self, scenario_params, tested_object)
+        with self._apply_patches(scenario_params, tested_object):
+            # Mock get_pod_name and run_rsh_cmd
+            tested_object.oc_api.get_pod_name = Mock(return_value="etcd-master-0")
+            tested_object.oc_api.run_rsh_cmd = self._create_curl_mock(self.sample1_metrics, self.sample2_good_metrics)
+            result = tested_object.run_rule()
+            assert result, f"Expected rule to pass, got: {result}"
+            assert result.status == "pass", f"Expected status 'pass', got '{result.status}': {result.message}"
 
     @pytest.mark.parametrize("scenario_params", scenario_warning)
     def test_scenario_warning(self, scenario_params, tested_object):
-        RuleTestBase.test_scenario_warning(self, scenario_params, tested_object)
+        with self._apply_patches(scenario_params, tested_object):
+            # Mock get_pod_name and run_rsh_cmd
+            tested_object.oc_api.get_pod_name = Mock(return_value="etcd-master-0")
+            tested_object.oc_api.run_rsh_cmd = self._create_curl_mock(self.sample1_metrics, self.sample2_slow_metrics)
+            result = tested_object.run_rule()
+            assert result.status == "warning", f"Expected status 'warning', got '{result.status}': {result.message}"
+            self._assert_message_match(result.message, scenario_params.failed_msg)
+
+    @pytest.mark.parametrize("scenario_params", scenario_failed)
+    def test_scenario_failed(self, scenario_params, tested_object):
+        with self._apply_patches(scenario_params, tested_object):
+            # Mock get_pod_name and run_rsh_cmd
+            tested_object.oc_api.get_pod_name = Mock(return_value="etcd-master-0")
+            tested_object.oc_api.run_rsh_cmd = self._create_curl_mock(self.sample1_metrics, self.sample2_critical_metrics)
+            result = tested_object.run_rule()
+            assert result.status == "fail", f"Expected status 'fail', got '{result.status}': {result.message}"
+            self._assert_message_match(result.message, scenario_params.failed_msg)
+
+    @pytest.mark.parametrize("scenario_params", scenario_info)
+    def test_scenario_info(self, scenario_params, tested_object):
+        with self._apply_patches(scenario_params, tested_object):
+            # Mock get_pod_name and run_rsh_cmd
+            tested_object.oc_api.get_pod_name = Mock(return_value="etcd-master-0")
+            tested_object.oc_api.run_rsh_cmd = self._create_curl_mock(self.sample1_metrics, self.sample2_low_traffic)
+            result = tested_object.run_rule()
+            assert result.status == "info", f"Expected status 'info', got '{result.status}': {result.message}"
+            self._assert_message_match(result.message, scenario_params.info_msg)

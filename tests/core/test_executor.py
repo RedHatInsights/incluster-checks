@@ -1,6 +1,7 @@
 """Tests for NodeExecutor."""
 
 import json
+import logging
 import threading
 import time
 from unittest.mock import Mock, patch, MagicMock
@@ -113,6 +114,25 @@ class TestNodeExecutor:
         assert executor1._pod_id != executor2._pod_id
         assert "test-node-debug-" in executor1._pod_id
         assert "test-node-debug-" in executor2._pod_id
+
+    @patch('in_cluster_checks.core.executor.oc')
+    @patch('in_cluster_checks.core.executor.time')
+    def test_pod_name_kept_when_wait_after_create_is_interrupted(self, mock_time, mock_oc):
+        """Ctrl+C during the wait after the pod is created must leave its name set, so cleanup can delete it."""
+        mock_result = Mock()
+        mock_result.out.return_value = json.dumps({"metadata": {"name": "temp", "namespace": "default"}, "spec": {}})
+        mock_oc.invoke.return_value = mock_result
+        mock_time.sleep.side_effect = KeyboardInterrupt
+
+        executor = NodeExecutor("test-node", "192.168.1.10")
+
+        with pytest.raises(KeyboardInterrupt):
+            executor.connect()
+
+        mock_oc.create.assert_called_once()
+        assert executor._pod_id is not None
+        assert "test-node-debug-" in executor._pod_id
+        assert executor.is_connected is False
 
     @patch('in_cluster_checks.core.executor.oc')
     def test_execute_cmd_success(self, mock_oc):
@@ -300,6 +320,27 @@ class TestNodeExecutor:
         assert executor.is_connected is False
         assert executor._pod_id is None
         mock_oc.delete.assert_called_once_with(mock_pod, cmd_args=['--grace-period=0', '--force'])
+
+    @patch('in_cluster_checks.core.executor.oc')
+    def test_close_connection_pod_already_deleted(self, mock_oc, caplog):
+        """Test that a debug pod that no longer exists is treated as deleted, not as a failure."""
+        executor = NodeExecutor("test-node", "192.168.1.10")
+        executor.is_connected = True
+        executor._pod_id = "test-pod"
+        executor.is_local = False
+
+        other_pod = Mock()
+        other_pod.name.return_value = "other-pod"
+        mock_oc.get_pods_by_node.return_value = [other_pod]
+
+        with caplog.at_level(logging.INFO):
+            executor.close_connection()
+
+        mock_oc.delete.assert_not_called()
+        assert "Debug pod test-pod for node test-node was already deleted" in caplog.text
+        assert "Failed to delete debug pod" not in caplog.text
+        assert executor.is_connected is False
+        assert executor._pod_id is None
 
     @patch('in_cluster_checks.core.executor.oc')
     def test_close_connection_failure(self, mock_oc):

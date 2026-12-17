@@ -5,6 +5,7 @@ Tests for SR-IOV Network Operator validations.
 import json
 from unittest.mock import Mock
 
+import openshift_client as oc
 import pytest
 
 from in_cluster_checks.rules.network.sriov_validations import VerifySriovOperatorConfigured
@@ -63,7 +64,7 @@ def _sriov_subscriptions(include_sriov=True, include_ovs_cni_env=True, empty_ovs
 
 SUBSCRIPTIONS_OC_CMD = (
     "get",
-    ("subscriptions.operators.coreos.com", "--all-namespaces", "-o", "json"),
+    ("subscriptions.operators.coreos.com", "-n", NAMESPACE, "-o", "json"),
 )
 
 
@@ -111,7 +112,41 @@ class TestVerifySriovOperatorConfigured(RuleTestBase):
             oc_cmd_output_dict={
                 SUBSCRIPTIONS_OC_CMD: CmdOutput(json.dumps(_sriov_subscriptions(include_sriov=False))),
             },
-            failed_msg=f"Subscription/{SUBSCRIPTION_NAME} not found",
+            failed_msg=(
+                f"Subscription/{SUBSCRIPTION_NAME} not found in {NAMESPACE} namespace. "
+                "Spectrum-X requires the SR-IOV Network Operator to be installed in this namespace."
+            ),
+        ),
+        RuleScenarioParams(
+            "SR-IOV operator not installed (subscription and config both absent)",
+            tested_object_mock_dict={
+                "oc_api.select_single_resource": Mock(return_value=None),
+                "oc_api.get_all_pods": Mock(return_value=[]),
+            },
+            oc_cmd_output_dict={
+                SUBSCRIPTIONS_OC_CMD: CmdOutput(json.dumps({"items": []})),
+            },
+            failed_msg=(
+                f"Subscription/{SUBSCRIPTION_NAME} not found in {NAMESPACE} namespace. "
+                "Spectrum-X requires the SR-IOV Network Operator to be installed in this namespace."
+            ),
+        ),
+        RuleScenarioParams(
+            "SriovOperatorConfig CRD not installed (subscription present)",
+            tested_object_mock_dict={
+                "oc_api.select_single_resource": Mock(
+                    side_effect=oc.OpenShiftPythonException(
+                        'error: the server doesn\'t have a resource type "sriovoperatorconfig"'
+                    )
+                ),
+                "oc_api.get_all_pods": Mock(
+                    return_value=[create_mock_pod(NAMESPACE, "sriov-network-operator-abc123", "Running")]
+                ),
+            },
+            oc_cmd_output_dict={
+                SUBSCRIPTIONS_OC_CMD: CmdOutput(json.dumps(_sriov_subscriptions())),
+            },
+            failed_msg=f"SriovOperatorConfig/{CONFIG_NAME} not found in {NAMESPACE} namespace",
         ),
         RuleScenarioParams(
             "SriovOperatorConfig not found",

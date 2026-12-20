@@ -1,11 +1,13 @@
 """Tests for NodeExecutorFactory."""
 
 import json
+import threading
 
 import pytest
 from unittest.mock import Mock, patch, MagicMock
 
 from in_cluster_checks import global_config
+from in_cluster_checks.core.executor import NodeExecutor
 from in_cluster_checks.core.executor_factory import NodeExecutorFactory
 from in_cluster_checks.utils.enums import Objectives
 
@@ -462,3 +464,115 @@ class TestNodeExecutorFactory:
 
         # Reset global config
         global_config.namespace = "test-default"
+
+    @patch("in_cluster_checks.core.executor_factory.oc")
+    def test_disconnect_all_when_threads_cannot_start(self, mock_oc, monkeypatch):
+        """Test that disconnect_all still disconnects every node when no new thread can be started."""
+
+        def never_start(thread):
+            raise RuntimeError("can't start new thread")
+
+        monkeypatch.setattr(threading.Thread, "start", never_start)
+        factory = NodeExecutorFactory()
+        mock_executor1 = Mock()
+        mock_executor2 = Mock()
+        factory._host_executors_dict = {"node1": mock_executor1, "node2": mock_executor2}
+
+        factory.disconnect_all()
+
+        mock_executor1.close_connection.assert_called_once()
+        mock_executor2.close_connection.assert_called_once()
+
+    def test_connect_interrupt_wait_covers_one_node_connect(self):
+        """The interrupt wait must outlast one node connect, so it follows the connect timeout."""
+        connect_time = NodeExecutor.CONNECT_TIMEOUT_SECONDS + NodeExecutor.POD_START_WAIT_SECONDS
+        assert NodeExecutorFactory.CONNECT_INTERRUPT_WAIT_SECONDS > connect_time
+
+    @patch("in_cluster_checks.core.executor_factory.oc")
+    @patch("in_cluster_checks.core.executor_factory.ParallelRunner.run_bounded")
+    def test_connect_all_waits_for_started_connects_on_interrupt(self, mock_run_bounded, mock_oc):
+        """Test connect_all waits for started connects on interrupt and has no fallback; disconnect the opposite."""
+        factory = NodeExecutorFactory()
+        factory._host_executors_dict = {"node1": Mock()}
+
+        factory.connect_all()
+        assert mock_run_bounded.call_args.kwargs["interrupt_wait_timeout"] == factory.CONNECT_INTERRUPT_WAIT_SECONDS
+        assert mock_run_bounded.call_args.kwargs["fallback_in_current_thread"] is False
+
+        factory.disconnect_all()
+        assert mock_run_bounded.call_args.kwargs["interrupt_wait_timeout"] is None
+        assert mock_run_bounded.call_args.kwargs["fallback_in_current_thread"] is True
+
+    @patch("in_cluster_checks.core.executor_factory.oc")
+    def test_connect_all_raises_when_no_thread_can_start(self, mock_oc, monkeypatch):
+        """Test that connect_all raises instead of connecting nodes one by one when no thread can start."""
+
+        def never_start(thread):
+            raise RuntimeError("can't start new thread")
+
+        monkeypatch.setattr(threading.Thread, "start", never_start)
+        factory = NodeExecutorFactory()
+        mock_executor = Mock()
+        factory._host_executors_dict = {"node1": mock_executor}
+
+        with pytest.raises(RuntimeError, match="^can't start new thread$"):
+            factory.connect_all()
+
+        mock_executor.connect.assert_not_called()
+
+    @patch("in_cluster_checks.core.executor_factory.oc")
+    def test_connect_and_disconnect_with_no_nodes(self, mock_oc):
+        """Test that connect_all and disconnect_all do nothing (and don't raise) when there are no nodes."""
+        factory = NodeExecutorFactory()
+        factory._host_executors_dict = {}
+
+        factory.connect_all()
+        factory.disconnect_all()
+
+    @patch("in_cluster_checks.core.executor_factory.oc")
+    def test_connect_all_logs_success_and_failure_counts(self, mock_oc, caplog):
+        """Test that a node whose connect raises is counted as failed and the others as successful."""
+        factory = NodeExecutorFactory()
+        failing = Mock()
+        failing.connect.side_effect = RuntimeError("cannot create pod")
+        factory._host_executors_dict = {"node1": Mock(), "node2": failing, "node3": Mock()}
+
+        with caplog.at_level("INFO", logger="in_cluster_checks.core.executor_factory"):
+            factory.connect_all()
+
+        assert "Connection: 3 nodes in parallel..." in caplog.text
+        assert "Connection complete: 2 successful, 1 failed" in caplog.text
+        assert "Failed to connect to node2: cannot create pod" in caplog.text
+
+    @patch("in_cluster_checks.core.executor_factory.oc")
+    def test_disconnect_all_logs_success_and_failure_counts(self, mock_oc, caplog):
+        """Test that a node whose disconnect raises is counted as failed and the others as successful."""
+        factory = NodeExecutorFactory()
+        failing = Mock()
+        failing.close_connection.side_effect = RuntimeError("delete failed")
+        factory._host_executors_dict = {"node1": Mock(), "node2": failing}
+
+        with caplog.at_level("INFO", logger="in_cluster_checks.core.executor_factory"):
+            factory.disconnect_all()
+
+        assert "Disconnect complete: 1 successful, 1 failed" in caplog.text
+        assert "Failed to disconnect from node2: delete failed" in caplog.text
+
+    @patch("in_cluster_checks.core.executor_factory.oc")
+    def test_action_that_raises_is_counted_as_failed(self, mock_oc, caplog, monkeypatch):
+        """Test that an action that raises (instead of returning False) is reported and counted as failed."""
+        reported = []
+        monkeypatch.setattr(threading, "excepthook", reported.append)
+        factory = NodeExecutorFactory()
+        factory._host_executors_dict = {"node1": Mock(), "node2": Mock()}
+
+        def action(node_name, executor):
+            if node_name == "node2":
+                raise ValueError("unexpected")
+            return True
+
+        with caplog.at_level("INFO", logger="in_cluster_checks.core.executor_factory"):
+            factory._run_on_all_nodes(action, "Test")
+
+        assert "Test complete: 1 successful, 1 failed" in caplog.text
+        assert [r.exc_type for r in reported] == [ValueError]

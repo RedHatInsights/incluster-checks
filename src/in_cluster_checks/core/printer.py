@@ -12,6 +12,7 @@ from collections import OrderedDict
 from typing import Any, Dict, List
 
 from in_cluster_checks import global_config
+from in_cluster_checks.core.process_limits import RESOURCE_LIMIT_RESULT_KEY
 from in_cluster_checks.utils.enums import Status
 from in_cluster_checks.utils.secret_filter import SecretFilter
 
@@ -77,6 +78,7 @@ class StructedPrinter:
         table_data: list = None,
         extra: dict = None,
         links: list = None,
+        resource_limit_error: bool = False,
     ):
         """
         Central print method (HC-style pattern).
@@ -102,6 +104,8 @@ class StructedPrinter:
             system_info: Structured data from RuleResult (e.g., Blueprint data)
             extra: Extra fields not shown in regular HTML view (e.g., html_tab, is_uniform)
             links: List of reference URLs for this rule (optional)
+            resource_limit_error: The rule was skipped because a process or thread could not be created
+                (kept in the internal result for the run summary, not written to the JSON)
         """
         # Filter sensitive data (HC pattern: matches StructedPrinter.encrypt_out)
         # Note: bash_cmd_lines and rule_log may contain secrets from system output
@@ -149,6 +153,8 @@ class StructedPrinter:
             result["extra"] = extra
         if links is not None:
             result["links"] = links
+        if resource_limit_error:
+            result[RESOURCE_LIMIT_RESULT_KEY] = True
 
         self.add_result(host_key, unique_operation_name, result)
 

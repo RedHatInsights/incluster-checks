@@ -1,13 +1,17 @@
 """Tests for DataCollectorRunner."""
 
+import errno
 import threading
+import time
 from unittest.mock import Mock, patch
 
 import pytest
 
 from in_cluster_checks.core.data_collector_runner import DataCollectorRunner
+from in_cluster_checks.core.parallel_runner import ParallelRunner
 from in_cluster_checks.utils.enums import Objectives
 from in_cluster_checks.core.exceptions import UnExpectedSystemOutput
+from tests.core.test_process_limits import _fork_failure
 
 class TestDataCollectorRunner:
     """Test DataCollectorRunner functionality."""
@@ -324,6 +328,112 @@ class TestDataCollectorRunner:
         # Verify cache hit message was added to rule_log
         assert len(results_dict["node1"]["rule_log"]) == 2  # Original log + cache hit message
 
+    @staticmethod
+    def _cache_collector(host_name, lock, collect_data):
+        collector = Mock()
+        collector.threadLock = lock
+        collector.__class__.__module__ = "test.module"
+        collector.__class__.__name__ = "TestCollector"
+        collector.get_host_name.return_value = host_name
+        collector.collect_data.side_effect = collect_data
+        collector.get_bash_cmd_lines.return_value = []
+        collector.get_rule_log.return_value = []
+        return collector
+
+    def test_run_data_collector_with_cache_collects_outside_the_lock(self):
+        """A collection that waits on another thread collecting a different key does not deadlock."""
+        shared_lock = threading.RLock()  # DataCollector.threadLock is one lock for every collector
+        rule = Mock(unique_name="TestRule")
+        inner_results = {}
+        inner = self._cache_collector("node2", shared_lock, lambda: "inner")
+
+        def outer_collect():
+            thread = threading.Thread(
+                target=DataCollectorRunner.run_data_collector_with_cache, args=(inner, inner_results, rule)
+            )
+            thread.start()
+            thread.join(timeout=5)
+            return "outer" if not thread.is_alive() else "deadlocked"
+
+        outer = self._cache_collector("node1", shared_lock, outer_collect)
+        results = {}
+        DataCollectorRunner.run_data_collector_with_cache(outer, results, rule)
+
+        assert results["node1"]["data"] == "outer"
+        assert inner_results["node2"]["data"] == "inner"
+
+    def test_run_data_collector_with_cache_cleared_during_collection(self):
+        """A clear while a collection runs: no KeyError, and the new cache stays empty."""
+
+        def collect_then_clear():
+            DataCollectorRunner.clear_data_collector_cache()
+            return "data"
+
+        collector = self._cache_collector("node1", threading.RLock(), collect_then_clear)
+        results = {}
+        DataCollectorRunner.run_data_collector_with_cache(collector, results, Mock(unique_name="TestRule"))
+
+        assert results["node1"]["data"] == "data"
+        assert DataCollectorRunner.data_collector_db == {}
+
+    def test_run_data_collector_with_cache_interrupted_collection_frees_the_key(self):
+        """Ctrl+C during a collection leaves no claimed key behind, so a later call collects again."""
+        rule = Mock(unique_name="TestRule")
+        interrupted = self._cache_collector("node1", threading.RLock(), KeyboardInterrupt)
+        with pytest.raises(KeyboardInterrupt):
+            DataCollectorRunner.run_data_collector_with_cache(interrupted, {}, rule)
+        assert DataCollectorRunner.data_collector_db == {}
+
+        collector = self._cache_collector("node1", threading.RLock(), lambda: "data")
+        results = {}
+        DataCollectorRunner.run_data_collector_with_cache(collector, results, rule)
+        assert results["node1"]["data"] == "data"
+
+    def test_run_data_collector_with_cache_interrupt_right_after_claim_frees_the_key(self):
+        """Ctrl+C between claiming the key and collecting it leaves no claimed key behind."""
+
+        class InterruptOnRelease:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc_info):
+                raise KeyboardInterrupt
+
+        collector = self._cache_collector("node1", InterruptOnRelease(), lambda: "data")
+        with pytest.raises(KeyboardInterrupt):
+            DataCollectorRunner.run_data_collector_with_cache(collector, {}, Mock(unique_name="TestRule"))
+
+        collector.collect_data.assert_not_called()
+        assert DataCollectorRunner.data_collector_db == {}
+
+    def test_run_data_collector_with_cache_waits_for_thread_collecting_same_key(self):
+        """A second thread that needs the same key waits for the first one and uses its result."""
+        rule = Mock(unique_name="TestRule")
+        started, release = threading.Event(), threading.Event()
+
+        def slow_collect():
+            started.set()
+            release.wait(timeout=5)
+            return "data"
+
+        collector = self._cache_collector("node1", threading.RLock(), slow_collect)
+        first, second = {}, {}
+        thread = threading.Thread(
+            target=DataCollectorRunner.run_data_collector_with_cache, args=(collector, first, rule)
+        )
+        thread.start()
+        assert started.wait(timeout=5)
+        waiter = threading.Thread(
+            target=DataCollectorRunner.run_data_collector_with_cache, args=(collector, second, rule)
+        )
+        waiter.start()
+        release.set()
+        thread.join(timeout=5)
+        waiter.join(timeout=5)
+
+        collector.collect_data.assert_called_once()
+        assert first["node1"]["data"] == second["node1"]["data"] == "data"
+
     def test_load_data_collector_to_cache_success(self):
         """Test successful data loading into cache."""
         collector = Mock()
@@ -340,15 +450,14 @@ class TestDataCollectorRunner:
 
         cache_key = ("test.module.TestCollector", "node1", "{}")
 
-        DataCollectorRunner._load_data_collector_to_cache(
+        cached = DataCollectorRunner._load_data_collector_to_cache(
             collector,
             cache_key,
             mock_rule_instance
         )
 
-        # Verify cache populated
-        assert cache_key in DataCollectorRunner.data_collector_db
-        cached = DataCollectorRunner.data_collector_db[cache_key]
+        # The entry is returned; the caller stores it
+        assert cache_key not in DataCollectorRunner.data_collector_db
         assert cached["data"] == {"memory": "16GB"}
         assert cached["exception"] is None
         assert cached["bash_cmd_lines"] == ["mem_cmd"]
@@ -370,15 +479,13 @@ class TestDataCollectorRunner:
 
         cache_key = ("test.module.TestCollector", "node1", "{}")
 
-        DataCollectorRunner._load_data_collector_to_cache(
+        cached = DataCollectorRunner._load_data_collector_to_cache(
             collector,
             cache_key,
             mock_rule_instance
         )
 
-        # Verify exception cached
-        assert cache_key in DataCollectorRunner.data_collector_db
-        cached = DataCollectorRunner.data_collector_db[cache_key]
+        # Verify exception returned in the entry
         assert cached["data"] is None
         assert isinstance(cached["exception"], Exception)
         assert str(cached["exception"]) == "Hardware read failed"
@@ -978,3 +1085,266 @@ class TestDataCollectorRunner:
 
         # Should not raise
         DataCollectorRunner.raise_if_no_collector_passed(mock_rule)
+
+
+class TestCollectorResourceLimitError:
+    """A data collector failure caused by the process/thread limit is marked on the rule."""
+
+    @staticmethod
+    def _collector(error):
+        collector = Mock()
+        collector.__class__.__module__ = "test.module"
+        collector.__class__.__name__ = "TestCollector"
+        collector.get_host_name.return_value = "node1"
+        collector.collect_data.side_effect = error
+        collector.get_bash_cmd_lines.return_value = []
+        collector.get_rule_log.return_value = []
+        return collector
+
+    @pytest.mark.parametrize(
+        ("error", "expected"),
+        [(RuntimeError("can't start new thread"), True), (Exception("Hardware read failed"), False)],
+    )
+    def test_load_data_collector_to_cache_marks_entry(self, error, expected):
+        rule = Mock(unique_name="TestRule")
+        cache_key = ("test.module.TestCollector", "node1", "{}")
+
+        entry = DataCollectorRunner._load_data_collector_to_cache(self._collector(error), cache_key, rule)
+
+        assert entry["resource_limit_error"] is expected
+
+    def test_run_collectors_sequentially_marks_result(self):
+        results_dict = {}
+
+        DataCollectorRunner.run_collectors_sequentially(
+            [self._collector(RuntimeError("can't start new thread"))], results_dict
+        )
+
+        assert results_dict["node1"]["resource_limit_error"] is True
+
+    def test_run_data_collector_with_cache_carries_mark(self):
+        DataCollectorRunner.clear_data_collector_cache()
+        collector = self._collector(RuntimeError("can't start new thread"))
+        collector.threadLock = threading.Lock()
+        results_dict = {}
+
+        DataCollectorRunner.run_data_collector_with_cache(collector, results_dict, Mock(unique_name="TestRule"))
+
+        assert results_dict["node1"]["resource_limit_error"] is True
+        DataCollectorRunner.clear_data_collector_cache()
+
+    def test_collector_that_succeeds_with_a_failed_command_is_marked_and_not_cached(self):
+        """collect_data() returned data although one of its commands could not start (e.g. oc exit code 2)."""
+        DataCollectorRunner.clear_data_collector_cache()
+        collector = self._collector(None)
+        collector.collect_data.side_effect = None
+        collector.collect_data.return_value = {"value": 1}
+        collector.resource_limit_error = True
+        collector.threadLock = threading.Lock()
+        results_dict = {}
+
+        DataCollectorRunner.run_data_collector_with_cache(collector, results_dict, Mock(unique_name="TestRule"))
+
+        assert results_dict["node1"]["data"] == {"value": 1}
+        assert results_dict["node1"]["resource_limit_error"] is True
+        assert DataCollectorRunner.data_collector_db == {}
+        DataCollectorRunner.clear_data_collector_cache()
+
+    def test_collectors_run_without_cache_carry_the_collector_mark(self):
+        collectors = [self._collector(None), self._collector(None)]
+        for collector, marked, host in zip(collectors, [True, False], ["node1", "node2"]):
+            collector.collect_data.side_effect = None
+            collector.collect_data.return_value = {}
+            collector.resource_limit_error = marked
+            collector.get_host_name.return_value = host
+        sequential, parallel = {}, {}
+
+        DataCollectorRunner.run_collectors_sequentially(collectors, sequential)
+        ParallelRunner.run_data_collectors_in_parallel(collectors, parallel)
+
+        for results_dict in (sequential, parallel):
+            assert results_dict["node1"]["resource_limit_error"] is True
+            assert results_dict["node2"]["resource_limit_error"] is False
+
+    def test_limit_failure_is_not_cached_so_the_next_rule_collects_again(self):
+        DataCollectorRunner.clear_data_collector_cache()
+        collector = self._collector([RuntimeError("can't start new thread"), {"value": 1}])
+        collector.threadLock = threading.Lock()
+        first, second = {}, {}
+
+        DataCollectorRunner.run_data_collector_with_cache(collector, first, Mock(unique_name="RuleA"))
+        DataCollectorRunner.run_data_collector_with_cache(collector, second, Mock(unique_name="RuleB"))
+
+        assert first["node1"]["resource_limit_error"] is True
+        assert second["node1"]["data"] == {"value": 1}
+        assert second["node1"]["exception"] is None
+        assert collector.collect_data.call_count == 2
+        DataCollectorRunner.clear_data_collector_cache()
+
+    def test_other_failure_is_cached(self):
+        DataCollectorRunner.clear_data_collector_cache()
+        collector = self._collector(Exception("Hardware read failed"))
+        collector.threadLock = threading.Lock()
+        first, second = {}, {}
+
+        DataCollectorRunner.run_data_collector_with_cache(collector, first, Mock(unique_name="RuleA"))
+        DataCollectorRunner.run_data_collector_with_cache(collector, second, Mock(unique_name="RuleB"))
+
+        assert str(second["node1"]["exception"]) == "Hardware read failed"
+        assert collector.collect_data.call_count == 1
+        DataCollectorRunner.clear_data_collector_cache()
+
+    def test_thread_waiting_on_a_limit_failure_collects_itself(self):
+        """A thread that waited for another thread's collection, which failed because of the limit and was
+        not cached, collects the data itself instead of waiting forever or reading a missing entry."""
+        DataCollectorRunner.clear_data_collector_cache()
+        first_started, release_first = threading.Event(), threading.Event()
+        calls = []
+
+        def collect_data():
+            calls.append(threading.current_thread().name)
+            if len(calls) == 1:
+                first_started.set()
+                release_first.wait(5)
+                raise RuntimeError("can't start new thread")
+            return {"value": 2}
+
+        collector = self._collector(None)
+        collector.collect_data.side_effect = collect_data
+        collector.threadLock = threading.Lock()
+        first, second = {}, {}
+        t1 = threading.Thread(
+            target=DataCollectorRunner.run_data_collector_with_cache, args=(collector, first, Mock(unique_name="A"))
+        )
+        t1.start()
+        assert first_started.wait(5)
+        t2 = threading.Thread(
+            target=DataCollectorRunner.run_data_collector_with_cache, args=(collector, second, Mock(unique_name="B"))
+        )
+        t2.start()
+        time.sleep(0.2)  # t2 is waiting on t1's claim
+        release_first.set()
+        t1.join(5)
+        t2.join(5)
+
+        assert not t1.is_alive() and not t2.is_alive()
+        assert first["node1"]["resource_limit_error"] is True
+        assert second["node1"]["data"] == {"value": 2}
+        assert len(calls) == 2
+        DataCollectorRunner.clear_data_collector_cache()
+
+    def test_run_data_collectors_in_parallel_marks_result(self):
+        results_dict = {}
+        collectors = [self._collector(RuntimeError("can't start new thread")), self._collector(Exception("x"))]
+        collectors[1].get_host_name.return_value = "node2"
+
+        ParallelRunner.run_data_collectors_in_parallel(collectors, results_dict)
+
+        assert results_dict["node1"]["resource_limit_error"] is True
+        assert results_dict["node2"]["resource_limit_error"] is False
+
+    def test_aggregate_collector_results_marks_rule(self):
+        rule = Mock(_bash_cmd_lines=[], _rule_log=[], resource_limit_error=False)
+        results_dict = {
+            "node1": {"data": {"cpu": "Intel"}, "exception": None, "bash_cmd_lines": [], "rule_log": []},
+            "node2": {
+                "data": None,
+                "exception": "BlockingIOError:\n     [Errno 11] Resource temporarily unavailable",
+                "resource_limit_error": True,
+                "bash_cmd_lines": [],
+                "rule_log": [],
+            },
+        }
+
+        DataCollectorRunner.aggregate_collector_results(rule, results_dict)
+
+        assert rule.resource_limit_error is True
+
+    def test_aggregate_collector_results_does_not_mark_other_errors(self):
+        rule = Mock(_bash_cmd_lines=[], _rule_log=[], resource_limit_error=False)
+        results_dict = {
+            "node1": {
+                "data": None,
+                "exception": Exception("x"),
+                "resource_limit_error": False,
+                "bash_cmd_lines": [],
+                "rule_log": [],
+            },
+        }
+
+        DataCollectorRunner.aggregate_collector_results(rule, results_dict)
+
+        assert rule.resource_limit_error is False
+
+
+def _plain_eagain() -> BlockingIOError:
+    """Return an EAGAIN error not raised by fork (e.g. non-blocking I/O), which is not the process limit."""
+    try:
+        raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+    except BlockingIOError as e:
+        return e
+
+
+class TestCollectorForkFailureReachesPrintedResult:
+    """A collector's fork failure is still marked after handle_collector_failures() turns it into text.
+
+    raise_collection_failed_on_all_hosts() keeps only str() of each exception ("[Errno 11] ..."), which drops
+    the type and the _execute_child frame, so the mark must be taken before that and carried on the rule.
+    """
+
+    class _Collector:
+        raise_collection_errors = True
+
+    @staticmethod
+    def _collector(error, host_name):
+        collector = Mock()
+        collector.__class__.__module__ = "test.module"
+        collector.__class__.__name__ = "TestCollector"
+        collector.threadLock = threading.Lock()
+        collector.resource_limit_error = False
+        collector.get_host_name.return_value = host_name
+        collector.collect_data.side_effect = error
+        collector.get_bash_cmd_lines.return_value = []
+        collector.get_rule_log.return_value = []
+        return collector
+
+    @staticmethod
+    def _collect(path, collectors, results_dict, rule):
+        if path == "sequential":
+            DataCollectorRunner.run_collectors_sequentially(collectors, results_dict)
+        elif path == "parallel":
+            ParallelRunner.run_data_collectors_in_parallel(collectors, results_dict)
+        else:
+            for collector in collectors:
+                DataCollectorRunner.run_data_collector_with_cache(collector, results_dict, rule)
+
+    @pytest.mark.parametrize("path", ["sequential", "parallel", "cached"])
+    @pytest.mark.parametrize(("make_error", "expected"), [(_fork_failure, True), (_plain_eagain, False)])
+    def test_mark_reaches_print_exception(self, path, make_error, expected):
+        DataCollectorRunner.clear_data_collector_cache()
+        collectors = [self._collector(make_error(), host) for host in ("node1", "node2")]
+        hosts_dict = {"node1": Mock(), "node2": Mock()}
+        rule = Mock(unique_name="TestRule", title="rule", _bash_cmd_lines=[], _rule_log=[], resource_limit_error=False)
+        rule.data_collector_exceptions = {}
+        rule.get_bash_cmd_lines.return_value = []
+        rule.get_rule_log.return_value = []
+        results_dict = {}
+        printer = Mock()
+
+        self._collect(path, collectors, results_dict, rule)
+        aggregated = DataCollectorRunner.aggregate_collector_results(rule, results_dict)
+        try:
+            DataCollectorRunner.handle_collector_failures(
+                rule, self._Collector, aggregated["host_exceptions"], hosts_dict
+            )
+        except UnExpectedSystemOutput as e:
+            assert "_execute_child" not in e.output
+            ParallelRunner.print_exception(e, printer, rule, in_maintenance=False, is_clean_cmd_info=False)
+        else:
+            pytest.fail("handle_collector_failures() did not raise")
+        finally:
+            DataCollectorRunner.clear_data_collector_cache()
+
+        result = printer.print_result.call_args.kwargs
+        assert result["status"] == "skip"
+        assert result["resource_limit_error"] is expected

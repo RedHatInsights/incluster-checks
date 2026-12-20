@@ -29,6 +29,7 @@ import openshift_client as oc
 
 from in_cluster_checks import global_config
 from in_cluster_checks.core.exceptions import UnExpectedSystemOutput
+from in_cluster_checks.core.process_limits import is_resource_limit_exception
 from in_cluster_checks.utils.parsing_utils import parse_json
 from in_cluster_checks.utils.safe_cmd_string import SafeCmdString
 
@@ -594,12 +595,16 @@ class OcApiUtils:
                         cmd_args=[pod, "bash", "-c", cmd_str],
                         auto_raise=False,
                     )
-            return result.status(), result.out(), result.err()
+            rc, out, err = result.status(), result.out(), result.err()
+            self.operator._note_resource_limit(cmd_str, rc, err)
+            return rc, out, err
 
         except Exception as e:
             # Return error without raising exception
             error_msg = f"Failed to rsh into pod {namespace}/{pod}: {str(e)}"
             self.logger.error(error_msg)
+            if is_resource_limit_exception(e):
+                self.operator._mark_resource_limit(cmd_str, error_msg)
             return 1, "", error_msg
 
     def run_oc_command(self, command: str, args: list, timeout: int = 120, raise_on_error: bool = True) -> tuple:
@@ -628,6 +633,7 @@ class OcApiUtils:
             rc = result.status()
             out = result.out()
             err = result.err()
+            self.operator._note_resource_limit(cmd_str, rc, err)
 
             # Print command output in debug mode
             self._debug_log(f"Command returned code: rc={rc}")

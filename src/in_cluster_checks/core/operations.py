@@ -12,6 +12,7 @@ from typing import Any
 
 from in_cluster_checks import global_config
 from in_cluster_checks.core.exceptions import UnExpectedSystemOutput
+from in_cluster_checks.core.process_limits import is_resource_limit_error
 from in_cluster_checks.utils.enums import Objectives
 from in_cluster_checks.utils.file_utils import FileUtils
 from in_cluster_checks.utils.oc_api_utils import OcApiUtils
@@ -110,6 +111,7 @@ class Operator:
 
         # Execute command (parallelized, no lock)
         return_code, out, err = self._host_executor.execute_cmd(cmd, timeout, add_bash_timeout=add_bash_timeout)
+        self._note_resource_limit(cmd, return_code, err)
 
         # In debug mode, print results with lock to prevent output interleaving
         if global_config.debug_rule_flag:
@@ -143,7 +145,9 @@ class Operator:
         cmd_str = str(cmd)
 
         if cached_pool.get(hostname, {}).get(cmd_str):
-            return cached_pool[hostname][cmd_str]
+            return_code, out, err = cached_pool[hostname][cmd_str]
+            self._note_resource_limit(cmd, return_code, err)
+            return return_code, out, err
 
         cached_pool[hostname] = cached_pool.get(hostname, {})
         res = self.run_cmd(cmd, timeout, hosts_cached_pool=None, add_bash_timeout=add_bash_timeout)
@@ -260,10 +264,26 @@ class Operator:
         self._bash_cmd_lines = []
         self._rule_log = []
         self._details = ""
+        # A process or thread could not be created, so the result may be based on incomplete data
+        self.resource_limit_error = False
 
     def _add_cmd_to_log(self, cmd: str | SafeCmdString):
         """Add command to bash_cmd_lines for tracking."""
         self._bash_cmd_lines.append(str(cmd))
+
+    def _mark_resource_limit(self, cmd: str | SafeCmdString, error: str):
+        """Mark the result as affected by the process/thread limit, keeping its status, and log the error."""
+        self.resource_limit_error = True
+        self._rule_log.append(f"A process or thread could not be created for: {cmd}\n{error}")
+
+    def _note_resource_limit(self, cmd: str | SafeCmdString, return_code: int, err: str):
+        """Mark the result if a command failed because a process or thread could not be created.
+
+        The command's result is returned to the caller unchanged, so the rule keeps deciding its status;
+        e.g. our local oc exits with code 2 and "pthread_create failed" when it cannot start its threads.
+        """
+        if return_code != 0 and is_resource_limit_error(err or ""):
+            self._mark_resource_limit(cmd, err)
 
     def _collect_cmd_info(self, cmd: str, out: str, err: str, max_line: int = 50, max_chars_in_line: int = 1000):
         """
@@ -372,6 +392,8 @@ class DataCollector(Operator):
     Data collectors gather information from nodes/containers without
     validating anything. They can be used by validators for comparison
     or analysis.
+
+    A collector must not run other collectors: only rules call run_data_collector().
 
     Important: Data collectors do NOT support many-to-many relationships.
     Supported patterns:

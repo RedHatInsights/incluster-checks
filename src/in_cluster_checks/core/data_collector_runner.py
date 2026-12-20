@@ -9,12 +9,14 @@ This module handles all data collector execution logic including:
 """
 
 import logging
+import threading
 from typing import Any, Dict
 
 from in_cluster_checks.core.exceptions import UnExpectedSystemOutput
 from in_cluster_checks.core.executor import OrchestratorExecutor
 from in_cluster_checks.core.operations import DataCollector
 from in_cluster_checks.core.parallel_runner import ParallelRunner
+from in_cluster_checks.core.process_limits import is_resource_limit_exception
 from in_cluster_checks.utils.dict_utils import convert_dict_to_sorted_json_str
 from in_cluster_checks.utils.enums import ORCHESTRATOR_HOST_NAME, Objectives
 
@@ -33,6 +35,7 @@ class DataCollectorRunner:
 
     # Class-level cache for many-to-one data collector results
     # Structure: {(class_full_name, host_name, kwargs_str): {data, exception, bash_cmd_lines, rule_log}}
+    # While a key is being collected, its value is a threading.Event that is set when it is done.
     # class_full_name example: "in_cluster_checks.rules.hw.ProcessorType"
     data_collector_db = {}
 
@@ -106,21 +109,48 @@ class DataCollectorRunner:
 
         # 2. Track if we loaded new data (vs using cached data)
         loaded_new_data = False
+        # Use this cache to the end: clear_data_collector_cache() replaces it, so a collection still
+        # running after a clear never fills the next run's cache
+        cache = cls.data_collector_db
 
         # 3. Fast path: Check cache WITHOUT lock
-        if cache_key not in cls.data_collector_db:
-            # 4. Cache miss: Acquire lock (collector's class-level threadLock)
-            with collector_instance.threadLock:
-                # 5. Double-check: Another thread may have filled cache while we waited
-                if cache_key not in cls.data_collector_db:
-                    # 6. Still empty: Collect data and store in cache
-                    cls._load_data_collector_to_cache(collector_instance, cache_key, rule_instance, **kwargs)
-                    loaded_new_data = True
+        cached_result = cache.get(cache_key)
+        while not isinstance(cached_result, dict):
+            in_progress = threading.Event()
+            claimed = False
+            try:
+                # 4. Cache miss: Acquire lock (collector's class-level threadLock) only to claim the key,
+                # so the lock is never held while collecting (no deadlock with nested parallel calls)
+                with collector_instance.threadLock:
+                    # 5. Double-check: Another thread may have filled or claimed the key while we waited
+                    entry = cache.get(cache_key)
+                    if entry is None:
+                        claimed = True
+                        cache[cache_key] = in_progress
 
-            # Lock released here (exiting 'with' block)
+                # Lock released here (exiting 'with' block)
+                if not claimed:
+                    if isinstance(entry, threading.Event):  # another thread is collecting this key
+                        entry.wait()
+                    cached_result = cache.get(cache_key)
+                    continue
 
-        # 7. Retrieve from cache (guaranteed to exist now)
-        cached_result = cls.data_collector_db[cache_key]
+                # 6. Still empty: Collect data and store it in the cache, unless it failed because of the
+                # process/thread limit: then the next rule that needs it tries again
+                cached_result = cls._load_data_collector_to_cache(
+                    collector_instance, cache_key, rule_instance, **kwargs
+                )
+                loaded_new_data = True
+                if not cached_result.get("resource_limit_error"):
+                    cache[cache_key] = cached_result
+            finally:
+                if claimed:
+                    if cache.get(cache_key) is in_progress:
+                        # Interrupted (e.g. Ctrl+C) or not cached: free the key for the threads waiting on it
+                        del cache[cache_key]
+                    in_progress.set()
+
+        # 7. Use the result (from the cache, or collected now)
         logger = logging.getLogger(__name__)
         rule_name = rule_instance.unique_name
 
@@ -136,6 +166,7 @@ class DataCollectorRunner:
         results_dict[host_name] = {
             "data": cached_result.get("data"),
             "exception": cached_result.get("exception"),
+            "resource_limit_error": cached_result.get("resource_limit_error", False),
             "bash_cmd_lines": cached_result.get("bash_cmd_lines"),
             "rule_log": rule_log,
         }
@@ -143,7 +174,7 @@ class DataCollectorRunner:
     @classmethod
     def _load_data_collector_to_cache(cls, collector_instance, cache_key: tuple, rule_instance, **kwargs):
         """
-        Execute data collection and store in cache with exception handling.
+        Execute data collection with exception handling and return the cache entry (the caller stores it).
 
         Args:
             collector_instance: DataCollector instance
@@ -160,37 +191,44 @@ class DataCollectorRunner:
             # Execute data collection
             data = collector_instance.collect_data(**kwargs)
 
-            # Store successful result in cache
-            cls.data_collector_db[cache_key] = {
+            # Successful result
+            entry = {
                 "data": data,
                 "exception": None,
+                "resource_limit_error": ParallelRunner.has_resource_limit_error(collector_instance),
                 "bash_cmd_lines": collector_instance.get_bash_cmd_lines(),
                 "rule_log": collector_instance.get_rule_log(),
             }
 
-            logger.debug(f"[CACHE] Cached data for {class_full_name} on {host_name} (triggered by rule: {rule_name})")
+            cached = "Not caching" if entry["resource_limit_error"] else "Cached"
+            logger.debug(f"[CACHE] {cached} data for {class_full_name} on {host_name} (triggered by rule: {rule_name})")
 
         except Exception as e:
-            # Store exception in cache
-            cls.data_collector_db[cache_key] = {
+            # Exception result
+            entry = {
                 "data": None,
                 "exception": e,
+                "resource_limit_error": ParallelRunner.has_resource_limit_error(collector_instance)
+                or is_resource_limit_exception(e),
                 "bash_cmd_lines": collector_instance.get_bash_cmd_lines(),
                 "rule_log": collector_instance.get_rule_log(),
             }
 
+            cached = "Not caching" if entry["resource_limit_error"] else "Cached"
             logger.warning(
-                f"[CACHE] Cached exception for {class_full_name} on {host_name} (triggered by rule: {rule_name}): {e}"
+                f"[CACHE] {cached} exception for {class_full_name} on {host_name} (triggered by rule: {rule_name}): {e}"
             )
+        return entry
 
     @classmethod
     def clear_data_collector_cache(cls):
         """
         Clear the data collector cache.
 
-        Call this after all domains complete to free memory.
+        Call this after all domains complete to free memory. Replaces the cache instead of emptying it,
+        so a collection still running in a background thread never fills the new one.
         """
-        cls.data_collector_db.clear()
+        cls.data_collector_db = {}
 
     @classmethod
     def run_collectors(
@@ -253,6 +291,7 @@ class DataCollectorRunner:
                 data = collector.collect_data(**kwargs)
                 results_dict[host_name] = {
                     "data": data,
+                    "resource_limit_error": ParallelRunner.has_resource_limit_error(collector),
                     "bash_cmd_lines": collector.get_bash_cmd_lines(),
                     "rule_log": collector.get_rule_log(),
                     "exception": None,
@@ -262,6 +301,8 @@ class DataCollectorRunner:
                 results_dict[host_name] = {
                     "data": None,
                     "exception": e,
+                    "resource_limit_error": ParallelRunner.has_resource_limit_error(collector)
+                    or is_resource_limit_exception(e),
                     "bash_cmd_lines": collector.get_bash_cmd_lines(),
                     "rule_log": collector.get_rule_log(),
                 }
@@ -392,6 +433,9 @@ class DataCollectorRunner:
             if result["exception"]:
                 rule_instance._rule_log.append(f"[{host_name}] ERROR: {result['exception']}")
                 host_exceptions[host_name] = result["exception"]
+            if result.get("resource_limit_error"):
+                # The collector's error or failed command is not the rule's own, so the mark is carried on the rule
+                rule_instance.resource_limit_error = True
 
         return {"simple_results": simple_results, "host_exceptions": host_exceptions}
 

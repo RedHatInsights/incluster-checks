@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, List
 
 from in_cluster_checks import global_config
 from in_cluster_checks.core.exceptions import UnExpectedSystemOutput
+from in_cluster_checks.core.process_limits import is_resource_limit_error, is_resource_limit_exception
 from in_cluster_checks.core.rule_result import RuleResult
 from in_cluster_checks.utils.enums import Objectives, Status
 
@@ -188,6 +189,7 @@ class ParallelRunner:
                 with lock:
                     results_dict[host_name] = {
                         "data": data,
+                        "resource_limit_error": ParallelRunner.has_resource_limit_error(collector),
                         "bash_cmd_lines": collector.get_bash_cmd_lines(),
                         "rule_log": collector.get_rule_log(),
                         "exception": None,
@@ -200,6 +202,8 @@ class ParallelRunner:
                         "bash_cmd_lines": collector.get_bash_cmd_lines(),
                         "rule_log": collector.get_rule_log(),
                         "exception": collector.format_exception_for_logging(e),
+                        "resource_limit_error": ParallelRunner.has_resource_limit_error(collector)
+                        or is_resource_limit_exception(e),
                     }
 
         # Run collectors in parallel
@@ -332,6 +336,11 @@ class ParallelRunner:
         return exception
 
     @staticmethod
+    def has_resource_limit_error(operation) -> bool:
+        """Return True if the rule or data collector (or a data collector of the rule) hit the process/thread limit."""
+        return getattr(operation, "resource_limit_error", False) is True
+
+    @staticmethod
     def print_exception(e: Exception, printer, hosted_rule_instance, in_maintenance: bool, is_clean_cmd_info: bool):
         """
         Classify and print exception following HC's pattern.
@@ -353,6 +362,11 @@ class ParallelRunner:
         # Format exception for better readability in JSON
         formatted_exception = ParallelRunner.format_exception_for_json(e, raw_trace)
 
+        # Decided before get_exception_str(), which may replace the trace with a placeholder
+        resource_limit_error = is_resource_limit_error(formatted_exception) or ParallelRunner.has_resource_limit_error(
+            hosted_rule_instance
+        )
+
         # Apply secret filtering if needed
         full_trace = ParallelRunner.get_exception_str(formatted_exception, is_clean_cmd_info)
 
@@ -371,6 +385,7 @@ class ParallelRunner:
                 exception=full_trace,
                 documentation_link=hosted_rule_instance.get_documentation_link(),
                 node_labels=hosted_rule_instance.get_node_labels(),
+                resource_limit_error=resource_limit_error,
             )
         else:
             # Generic exception - skip status
@@ -388,6 +403,7 @@ class ParallelRunner:
                 describe_msg="Unexpected error (details in the .json file)",
                 documentation_link=hosted_rule_instance.get_documentation_link(),
                 node_labels=hosted_rule_instance.get_node_labels(),
+                resource_limit_error=resource_limit_error,
             )
 
     @staticmethod
@@ -434,6 +450,7 @@ class ParallelRunner:
                     documentation_link=hosted_rule_instance.get_documentation_link(),
                     node_labels=hosted_rule_instance.get_node_labels(),
                     links=hosted_rule_instance.__class__.get_links(),
+                    resource_limit_error=ParallelRunner.has_resource_limit_error(hosted_rule_instance),
                 )
                 return
 
@@ -482,4 +499,5 @@ class ParallelRunner:
                 table_data=result.table_data,  # Add table data
                 extra=result.extra,  # Add custom fields
                 links=hosted_rule_instance.__class__.get_links(),
+                resource_limit_error=ParallelRunner.has_resource_limit_error(hosted_rule_instance),
             )

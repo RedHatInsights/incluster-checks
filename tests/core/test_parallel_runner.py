@@ -1,8 +1,10 @@
 """Tests for ParallelRunner."""
 
+import errno
 import logging
 import os
 import signal
+import subprocess
 import threading
 import time
 from unittest.mock import Mock, patch
@@ -10,7 +12,9 @@ from unittest.mock import Mock, patch
 import pytest
 
 from in_cluster_checks import global_config
+from in_cluster_checks.core.exceptions import UnExpectedSystemOutput
 from in_cluster_checks.core.parallel_runner import ParallelRunner
+from in_cluster_checks.core.rule_result import PrerequisiteResult, RuleResult
 
 
 class TestParallelRunner:
@@ -173,6 +177,22 @@ class TestRunBounded:
         with pytest.raises(ValueError, match=f"max_workers must be at least 1, got {max_workers}"):
             ParallelRunner.run_bounded([0, 1], target)
         target.assert_not_called()
+
+    def test_max_workers_one_runs_items_one_by_one(self, monkeypatch):
+        """With max_workers=1, items run one at a time, in the given order, in one worker thread."""
+        monkeypatch.setattr(global_config, "max_workers", 1)
+        state, target = self._tracking_target()
+        threads = set()
+
+        def tracked(item):
+            threads.add(threading.current_thread().name)
+            target(item)
+
+        ParallelRunner.run_bounded(list(range(5)), tracked)
+
+        assert state["done"] == list(range(5))
+        assert state["peak"] == 1
+        assert len(threads) == 1
 
     def test_run_bounded_never_exceeds_max_workers(self, monkeypatch):
         monkeypatch.setattr(global_config, "max_workers", 3)
@@ -534,3 +554,114 @@ class TestRunBounded:
         ParallelRunner.run_bounded([0], target, interrupt_wait_timeout=1, fallback_in_current_thread=True, extra="value")
 
         assert received == [{"extra": "value"}]
+
+
+class TestPrintExceptionResourceLimit:
+    """print_exception() marks results skipped because a process or thread could not be created."""
+
+    @staticmethod
+    def _print(failing_action, is_clean_cmd_info=False):
+        printer = Mock()
+        rule = Mock(title="rule")
+        rule.get_bash_cmd_lines.return_value = []
+        rule.get_rule_log.return_value = []
+        try:
+            failing_action()
+        except Exception as e:
+            ParallelRunner.print_exception(e, printer, rule, in_maintenance=False, is_clean_cmd_info=is_clean_cmd_info)
+        return printer.print_result.call_args.kwargs
+
+    @staticmethod
+    def _fail_fork():
+        eagain = BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+        with patch("subprocess._fork_exec", side_effect=eagain):
+            subprocess.Popen(["true"])
+
+    def test_marks_fork_failure(self):
+        result = self._print(self._fail_fork)
+        assert result["status"] == "skip"
+        assert result["resource_limit_error"] is True
+
+    def test_marks_fork_failure_when_trace_is_hidden(self):
+        """The mark is decided before the trace of a rule with is_clean_cmd_info is replaced."""
+        result = self._print(self._fail_fork, is_clean_cmd_info=True)
+        assert result["exception"] == "** full trace is not available here for this rule **"
+        assert result["resource_limit_error"] is True
+
+    def test_marks_go_thread_error_in_unexpected_system_output(self):
+        def fail():
+            raise UnExpectedSystemOutput("10.0.0.1", "lsblk", "runtime/cgo: pthread_create failed")
+
+        result = self._print(fail)
+        assert result["problem_type"] == "SYS_PROBLEM"
+        assert result["resource_limit_error"] is True
+
+    def test_does_not_mark_other_errors(self):
+        def fail():
+            raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+
+        assert self._print(fail)["resource_limit_error"] is False
+
+    def test_marks_error_when_a_data_collector_hit_the_limit(self):
+        """A collector's fork failure reaches the rule only as text ("[Errno 11] ..."), so the rule carries the mark."""
+        printer = Mock()
+        rule = Mock(title="rule", resource_limit_error=True)
+        rule.get_bash_cmd_lines.return_value = []
+        rule.get_rule_log.return_value = []
+        try:
+            raise UnExpectedSystemOutput("node1", "DataCollector: X", "[Errno 11] Resource temporarily unavailable")
+        except UnExpectedSystemOutput as e:
+            ParallelRunner.print_exception(e, printer, rule, in_maintenance=False, is_clean_cmd_info=False)
+
+        assert printer.print_result.call_args.kwargs["resource_limit_error"] is True
+
+
+class TestRunRuleOnOneHostResourceLimit:
+    """A rule that returns a result from incomplete collector data is marked."""
+
+    class _RuleMock(Mock):
+        @classmethod
+        def get_links(cls):
+            return []
+
+    def _run(self, resource_limit_error):
+        printer = Mock()
+        rule = self._RuleMock(title="rule", resource_limit_error=resource_limit_error)
+        rule.get_host_roles.return_value = []
+        rule.is_prerequisite_fulfilled.return_value = PrerequisiteResult.met()
+        rule.run_rule.return_value = RuleResult.passed()
+        ParallelRunner.run_rule_on_one_host(rule, printer)
+        return printer.print_result.call_args.kwargs
+
+    def test_marks_result_when_a_data_collector_hit_the_limit(self):
+        result = self._run(True)
+        assert result["status"] == "pass"
+        assert result["resource_limit_error"] is True
+
+    def test_does_not_mark_result_otherwise(self):
+        assert self._run(False)["resource_limit_error"] is False
+
+    def test_marks_failed_result_and_keeps_its_status(self):
+        """E.g. a rule that reports "not reachable" because its oc command could not start its threads."""
+        printer = Mock()
+        rule = self._RuleMock(title="rule", resource_limit_error=True)
+        rule.get_host_roles.return_value = []
+        rule.is_prerequisite_fulfilled.return_value = PrerequisiteResult.met()
+        rule.run_rule.return_value = RuleResult.failed("host is not reachable")
+        ParallelRunner.run_rule_on_one_host(rule, printer)
+
+        result = printer.print_result.call_args.kwargs
+        assert result["status"] == "fail"
+        assert result["resource_limit_error"] is True
+
+    @pytest.mark.parametrize("resource_limit_error", [True, False])
+    def test_not_applicable_result_is_marked_when_the_prerequisite_hit_the_limit(self, resource_limit_error):
+        printer = Mock()
+        rule = self._RuleMock(title="rule", resource_limit_error=resource_limit_error)
+        rule.get_host_roles.return_value = []
+        rule.is_prerequisite_fulfilled.return_value = PrerequisiteResult.not_met("command not found")
+        ParallelRunner.run_rule_on_one_host(rule, printer)
+
+        result = printer.print_result.call_args.kwargs
+        assert result["status"] == "na"
+        assert result["resource_limit_error"] is resource_limit_error

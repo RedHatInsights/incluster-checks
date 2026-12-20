@@ -339,7 +339,12 @@ class NodeExecutorFactory:
         self.logger.info(f"{action_name} complete: {successful} successful, {failed} failed")
 
     def connect_all(self):
-        """Connect to all nodes (create debug pods) in parallel."""
+        """Connect to all nodes (create debug pods) in parallel.
+
+        A node that fails here is not given up: each rule that runs on it tries to connect again.
+        """
+        failed_nodes: list[str] = []
+        failed_lock = threading.Lock()
 
         def connect_node(node_name, executor):
             try:
@@ -349,18 +354,26 @@ class NodeExecutorFactory:
                 return True
             except Exception as e:
                 self.logger.error(f"Failed to connect to {node_name}: {e}")
+                with failed_lock:
+                    failed_nodes.append(node_name)
                 return False
 
         # On interrupt, wait for connects already started so every created pod has its
         # name set before cleanup runs (otherwise close_connection() skips it).
         self._run_on_all_nodes(connect_node, "Connection", interrupt_wait_timeout=self.CONNECT_INTERRUPT_WAIT_SECONDS)
+        if failed_nodes:
+            self.logger.info(
+                f"Not connected yet: {', '.join(sorted(failed_nodes))}. Each rule that runs on these nodes "
+                "tries to connect again; a later success is logged as 'Connected to <node> on retry'."
+            )
 
     def disconnect_all(self):
         """Disconnect from all nodes (delete debug pods) in parallel."""
 
         def disconnect_node(node_name, executor):
             try:
-                executor.close_connection()
+                if not executor.close_connection():
+                    return False
                 self.logger.debug(f"Disconnected from {node_name}")
                 return True
             except Exception as e:

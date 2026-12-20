@@ -543,6 +543,18 @@ class TestNodeExecutorFactory:
         assert "Connection: 3 nodes in parallel..." in caplog.text
         assert "Connection complete: 2 successful, 1 failed" in caplog.text
         assert "Failed to connect to node2: cannot create pod" in caplog.text
+        assert "Not connected yet: node2. Each rule that runs on these nodes tries to connect again" in caplog.text
+
+    @patch("in_cluster_checks.core.executor_factory.oc")
+    def test_connect_all_without_failures_does_not_log_retry_note(self, mock_oc, caplog):
+        factory = NodeExecutorFactory()
+        factory._host_executors_dict = {"node1": Mock(), "node2": Mock()}
+
+        with caplog.at_level("INFO", logger="in_cluster_checks.core.executor_factory"):
+            factory.connect_all()
+
+        assert "Connection complete: 2 successful, 0 failed" in caplog.text
+        assert "Not connected yet" not in caplog.text
 
     @patch("in_cluster_checks.core.executor_factory.oc")
     def test_disconnect_all_logs_success_and_failure_counts(self, mock_oc, caplog):
@@ -557,6 +569,23 @@ class TestNodeExecutorFactory:
 
         assert "Disconnect complete: 1 successful, 1 failed" in caplog.text
         assert "Failed to disconnect from node2: delete failed" in caplog.text
+
+    @patch("in_cluster_checks.core.executor_factory.oc")
+    def test_disconnect_all_counts_pod_that_could_not_be_deleted_as_failed(self, mock_oc, caplog):
+        """Test that close_connection() returning False (the error is logged there) is counted as failed."""
+        factory = NodeExecutorFactory()
+        failing = Mock()
+        failing.close_connection.return_value = False
+        succeeding = Mock()
+        succeeding.close_connection.return_value = True
+        factory._host_executors_dict = {"node1": succeeding, "node2": failing}
+
+        with caplog.at_level("DEBUG", logger="in_cluster_checks.core.executor_factory"):
+            factory.disconnect_all()
+
+        assert "Disconnect complete: 1 successful, 1 failed" in caplog.text
+        assert "Disconnected from node1" in caplog.text
+        assert "Disconnected from node2" not in caplog.text
 
     @patch("in_cluster_checks.core.executor_factory.oc")
     def test_action_that_raises_is_counted_as_failed(self, mock_oc, caplog, monkeypatch):

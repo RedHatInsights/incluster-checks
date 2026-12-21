@@ -364,7 +364,8 @@ class YumlockFileCheck(Rule):
 
     def run_rule(self):
         # Verify yum.pid file exists or not
-        return_code, output, err = self.run_cmd(SafeCmdString("ls /var/run/yum.pid"))
+        cmd = SafeCmdString("ls /var/run/yum.pid")
+        return_code, output, err = self.run_cmd(cmd)
 
         if return_code == 2:
             return RuleResult.passed()
@@ -373,7 +374,7 @@ class YumlockFileCheck(Rule):
         else:
             raise UnExpectedSystemOutput(
                 ip=self.get_host_ip(),
-                cmd="ls /var/run/yum.pid",
+                cmd=cmd,
                 output=f"stdout: {output}, stderr: {err}",
                 message=f"Unexpected ls return code: {return_code}",
             )

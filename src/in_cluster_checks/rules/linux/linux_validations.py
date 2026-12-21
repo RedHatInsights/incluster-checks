@@ -378,3 +378,78 @@ class YumlockFileCheck(Rule):
                 output=f"stdout: {output}, stderr: {err}",
                 message=f"Unexpected ls return code: {return_code}",
             )
+
+
+class AreHugepagesIommuKernelArgsSet(Rule):
+    """Verify hugepages and IOMMU kernel arguments are configured for Spectrum-X SuperNIC DMA/RDMA offload."""
+
+    objective_hosts = [Objectives.WORKERS]
+    unique_name = "are_hugepages_iommu_kernel_args_set"
+    title = "Verify hugepages and IOMMU kernel arguments are configured"
+    supported_profiles = {"spectrum-x"}
+    links = [
+        "https://redhat.atlassian.net/wiki/spaces/PDRIVE/pages/502924625",
+    ]
+
+    REQUIRED_KERNEL_ARGS = [
+        "module_blacklist=irdma",
+        "default_hugepagesz=1G",
+        "hugepagesz=1G",
+        "hugepages=16",
+        "intel_iommu=on",
+        "iommu=pt",
+        "pci=realloc=on",
+    ]
+
+    def run_rule(self):
+        cmdline = self.get_output_from_run_cmd(SafeCmdString("cat /proc/cmdline"))
+        satisfied_args = self._get_satisfied_args(cmdline.split())
+
+        missing_args = [arg for arg in self.REQUIRED_KERNEL_ARGS if arg not in satisfied_args]
+
+        if missing_args:
+            return RuleResult.failed(
+                f"Missing required kernel arguments for Spectrum-X (99-kernel-args-hugepages): {missing_args}"
+            )
+
+        return RuleResult.passed()
+
+    @staticmethod
+    def _get_satisfied_args(tokens: list[str]) -> set[str]:
+        """Return the required arguments that are effectively set, resolving order-dependent kernel semantics."""
+        satisfied = set(tokens)
+        satisfied.discard("module_blacklist=irdma")
+        satisfied.discard("hugepages=16")
+        satisfied.discard("intel_iommu=on")
+
+        blacklisted_modules: set[str] = set()
+        hugepage_counts: dict[str, str] = {}
+        current_size = None
+        default_size = None
+        intel_iommu_options: list[str] = []
+        pending_counts = []
+
+        for token in tokens:
+            key, _, value = token.partition("=")
+            if key == "module_blacklist":
+                blacklisted_modules.update(value.split(","))
+            elif key == "default_hugepagesz":
+                default_size = value
+            elif key == "hugepagesz":
+                current_size = value
+            elif key == "hugepages":
+                pending_counts.append((current_size, value))
+            elif key == "intel_iommu":
+                intel_iommu_options = value.split(",")
+
+        for size, count in pending_counts:
+            hugepage_counts[size or default_size or ""] = count
+
+        if "irdma" in blacklisted_modules:
+            satisfied.add("module_blacklist=irdma")
+        if hugepage_counts.get("1G") == "16":
+            satisfied.add("hugepages=16")
+        if "on" in intel_iommu_options:
+            satisfied.add("intel_iommu=on")
+
+        return satisfied

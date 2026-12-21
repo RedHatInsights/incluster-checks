@@ -1,16 +1,9 @@
-"""
-Spectrum-X NIC interface naming validations for OpenShift clusters.
-
-Verifies that NVIDIA Spectrum-X SuperNIC (CX-8/CX-9) physical-function interfaces
-on worker nodes have been renamed according to the cluster's NicInterfaceNameTemplate
-custom resource (configuration.net.nvidia.com/v1alpha1).
-"""
-
 import re
 from typing import Dict, List, Optional
 
 import openshift_client as oc
 
+from in_cluster_checks.core.exceptions import UnExpectedSystemOutput
 from in_cluster_checks.core.operations import DataCollector
 from in_cluster_checks.core.rule import OrchestratorRule, PrerequisiteResult, RuleResult
 from in_cluster_checks.utils.enums import Objectives
@@ -55,9 +48,7 @@ class NicInterfaceNameCollector(DataCollector):
 
     def _collect_pci_map(self, cmd: SafeCmdString, pattern: re.Pattern) -> Dict[str, str]:
         """Run a symlink-listing command and map PCI address -> device name."""
-        return_code, out, _ = self.run_cmd(cmd)
-        if return_code != 0:
-            return {}
+        return_code, out, err = self.run_cmd(cmd)
 
         pci_to_device = {}
         for line in out.splitlines():
@@ -65,6 +56,16 @@ class NicInterfaceNameCollector(DataCollector):
             if match:
                 device_name, pci_address = match.groups()
                 pci_to_device[pci_address] = device_name
+
+        if return_code != 0:
+            error_lines = [line for line in err.splitlines() if line.strip()]
+            if not error_lines or any("No such file or directory" not in line for line in error_lines):
+                raise UnExpectedSystemOutput(
+                    ip=self.get_host_ip(),
+                    cmd=cmd,
+                    output=out + err,
+                    message=f"Command failed with return code {return_code}",
+                )
 
         return pci_to_device
 
@@ -94,6 +95,14 @@ class AreNicInterfacesRenamedPerTemplate(OrchestratorRule):
     CR_RESOURCE_TYPE = "nicinterfacenametemplates.configuration.net.nvidia.com"
     CR_NAMESPACE = "nvidia-network-operator"
 
+    _crs: Optional[list] = None
+
+    def _get_crs(self) -> list:
+        """Fetch NicInterfaceNameTemplate CRs once per rule instance."""
+        if self._crs is None:
+            self._crs = self.oc_api.select_resources(self.CR_RESOURCE_TYPE, namespace=self.CR_NAMESPACE, timeout=30)
+        return self._crs
+
     def is_prerequisite_fulfilled(self) -> PrerequisiteResult:
         """
         Check if a NicInterfaceNameTemplate CR exists in the nvidia-network-operator namespace.
@@ -102,7 +111,7 @@ class AreNicInterfacesRenamedPerTemplate(OrchestratorRule):
             PrerequisiteResult indicating if the CR is present
         """
         try:
-            crs = self.oc_api.select_resources(self.CR_RESOURCE_TYPE, namespace=self.CR_NAMESPACE, timeout=30)
+            crs = self._get_crs()
         except oc.OpenShiftPythonException as e:
             error_msg = str(e).lower()
             if (
@@ -129,7 +138,7 @@ class AreNicInterfacesRenamedPerTemplate(OrchestratorRule):
         Returns:
             RuleResult indicating whether all declared rails/planes are correctly renamed
         """
-        crs = self.oc_api.select_resources(self.CR_RESOURCE_TYPE, namespace=self.CR_NAMESPACE, timeout=30)
+        crs = self._get_crs()
         collected = self.run_data_collector(NicInterfaceNameCollector)
 
         exceptions = self.get_data_collector_exceptions(NicInterfaceNameCollector)
@@ -142,30 +151,36 @@ class AreNicInterfacesRenamedPerTemplate(OrchestratorRule):
         node_labels = self._get_node_labels()
 
         failures: List[str] = []
+        checked_nodes = 0
         for node_name, node_data in collected.items():
-            cr = self._find_matching_cr(crs, node_labels.get(node_name, {}))
-            if cr is None:
-                failures.append(f"{node_name}: no NicInterfaceNameTemplate CR matches this node's labels")
+            matching_crs = self._find_matching_crs(crs, node_labels.get(node_name, {}))
+            if not matching_crs:
                 continue
-            failures.extend(self._check_node_against_cr(node_name, node_data, cr))
+            checked_nodes += 1
+            if len(matching_crs) > 1:
+                names = ", ".join(sorted(cr.as_dict()["metadata"]["name"] for cr in matching_crs))
+                failures.append(f"{node_name}: multiple NicInterfaceNameTemplate CRs match this node: {names}")
+                continue
+            failures.extend(self._check_node_against_cr(node_name, node_data, matching_crs[0]))
 
         if failures:
             return RuleResult.failed("\n".join(failures))
 
-        return RuleResult.passed(f"All NIC interfaces correctly renamed on {len(collected)} node(s)")
+        return RuleResult.passed(f"All NIC interfaces correctly renamed on {checked_nodes} node(s)")
 
     def _get_node_labels(self) -> Dict[str, Dict[str, str]]:
         """Build a map of node name -> labels for NicInterfaceNameTemplate nodeSelector matching."""
         nodes = self.oc_api.get_all_nodes()
         return {node.as_dict()["metadata"]["name"]: node.as_dict()["metadata"].get("labels", {}) for node in nodes}
 
-    def _find_matching_cr(self, crs: list, node_labels: Dict[str, str]):
-        """Find the first CR whose spec.nodeSelector matches the given node labels."""
+    def _find_matching_crs(self, crs: list, node_labels: Dict[str, str]) -> list:
+        """Find all CRs whose spec.nodeSelector matches the given node labels (empty selector matches all)."""
+        matching = []
         for cr in crs:
-            node_selector = cr.as_dict().get("spec", {}).get("nodeSelector", {})
+            node_selector = cr.as_dict().get("spec", {}).get("nodeSelector") or {}
             if all(node_labels.get(key) == value for key, value in node_selector.items()):
-                return cr
-        return None
+                matching.append(cr)
+        return matching
 
     def _check_node_against_cr(self, node_name: str, node_data: Optional[dict], cr) -> List[str]:
         """Compare a node's collected interfaces against a CR's declared rails/planes."""
@@ -176,6 +191,22 @@ class AreNicInterfacesRenamedPerTemplate(OrchestratorRule):
         net_prefix = spec.get("netDevicePrefix", "")
         rdma_prefix = spec.get("rdmaDevicePrefix", "")
         rail_pci_addresses = spec.get("railPciAddresses", [])
+
+        missing_fields = [
+            field
+            for field, value in (
+                ("netDevicePrefix", net_prefix),
+                ("rdmaDevicePrefix", rdma_prefix),
+                ("railPciAddresses", rail_pci_addresses),
+            )
+            if not value
+        ]
+        if missing_fields:
+            cr_name = cr.as_dict()["metadata"]["name"]
+            return [
+                f"{node_name}: NicInterfaceNameTemplate '{cr_name}' is missing required field(s): "
+                f"{', '.join(missing_fields)}"
+            ]
 
         net_map = node_data.get("net", {})
         rdma_map = node_data.get("rdma", {})

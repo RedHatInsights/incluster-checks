@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import openshift_client as oc
 import pytest
 
+from in_cluster_checks.core.exceptions import UnExpectedSystemOutput
 from in_cluster_checks.rules.network.spectrum_x_nic_validations import (
     AreNicInterfacesRenamedPerTemplate,
     NicInterfaceNameCollector,
@@ -82,11 +83,37 @@ class TestNicInterfaceNameCollector(DataCollectorTestBase):
             },
             scenario_res=None,
         ),
+        DataCollectorScenarioParams(
+            "valid entries preserved when ls exits non-zero for missing paths",
+            cmd_input_output_dict={
+                NET_LS_CMD: CmdOutput(
+                    "lrwxrwxrwx. 1 root root 0 Jan  1 00:00 /sys/class/net/eth_r0_p0/device -> ../../../0000:18:00.0",
+                    return_code=2,
+                    err="ls: cannot access '/sys/class/net/lo/device': No such file or directory",
+                ),
+                RDMA_LS_CMD: CmdOutput("", return_code=2, err="No such file or directory"),
+            },
+            scenario_res={"net": {"0000:18:00.0": "eth_r0_p0"}, "rdma": {}},
+        ),
     ]
 
     @pytest.mark.parametrize("scenario_params", scenarios)
     def test_collect_data(self, scenario_params, tested_object):
         DataCollectorTestBase.test_collect_data(self, scenario_params, tested_object)
+
+    def test_collect_data_raises_on_unexpected_ls_failure(self, tested_object):
+        scenario_params = DataCollectorScenarioParams(
+            "permission denied",
+            cmd_input_output_dict={
+                NET_LS_CMD: CmdOutput("", return_code=2, err="ls: cannot open directory: Permission denied"),
+                RDMA_LS_CMD: CmdOutput("", return_code=2, err="No such file or directory"),
+            },
+            scenario_res=None,
+        )
+        self._init_data_collector_object(tested_object, scenario_params)
+
+        with pytest.raises(UnExpectedSystemOutput):
+            tested_object.collect_data()
 
 
 class TestAreNicInterfacesRenamedPerTemplate(RuleTestBase):
@@ -145,6 +172,23 @@ class TestAreNicInterfacesRenamedPerTemplate(RuleTestBase):
                     }
                 }
             },
+        ),
+        RuleScenarioParams(
+            "worker outside every CR nodeSelector is skipped",
+            tested_object_mock_dict={
+                "oc_api": Mock(
+                    select_resources=Mock(
+                        return_value=[
+                            _mock_cr(
+                                node_selector={"node-role.kubernetes.io/other": ""},
+                                rail_pci_addresses=[["0000:18:00.0"]],
+                            )
+                        ]
+                    ),
+                    get_all_nodes=Mock(return_value=[_mock_node("worker-0", WORKER_LABELS)]),
+                )
+            },
+            data_collector_dict={NicInterfaceNameCollector: {"worker-0": None}},
         ),
     ]
 
@@ -210,15 +254,13 @@ class TestAreNicInterfacesRenamedPerTemplate(RuleTestBase):
             failed_msg="worker-0: no Spectrum-X network interfaces found on node",
         ),
         RuleScenarioParams(
-            "no CR matches node labels",
+            "multiple CRs match the same node",
             tested_object_mock_dict={
                 "oc_api": Mock(
                     select_resources=Mock(
                         return_value=[
-                            _mock_cr(
-                                node_selector={"node-role.kubernetes.io/other": ""},
-                                rail_pci_addresses=[["0000:18:00.0"]],
-                            )
+                            _mock_cr(name="cr-a", rail_pci_addresses=[["0000:18:00.0"]]),
+                            _mock_cr(name="cr-b", node_selector=WORKER_LABELS, rail_pci_addresses=[["0000:18:00.0"]]),
                         ]
                     ),
                     get_all_nodes=Mock(return_value=[_mock_node("worker-0", WORKER_LABELS)]),
@@ -229,7 +271,27 @@ class TestAreNicInterfacesRenamedPerTemplate(RuleTestBase):
                     "worker-0": {"net": {"0000:18:00.0": "eth_r0_p0"}, "rdma": {"0000:18:00.0": "roce_r0"}}
                 }
             },
-            failed_msg="worker-0: no NicInterfaceNameTemplate CR matches this node's labels",
+            failed_msg="worker-0: multiple NicInterfaceNameTemplate CRs match this node: cr-a, cr-b",
+        ),
+        RuleScenarioParams(
+            "CR missing required spec fields",
+            tested_object_mock_dict={
+                "oc_api": Mock(
+                    select_resources=Mock(
+                        return_value=[_mock_cr(node_selector=WORKER_LABELS, net_prefix="", rail_pci_addresses=[])]
+                    ),
+                    get_all_nodes=Mock(return_value=[_mock_node("worker-0", WORKER_LABELS)]),
+                )
+            },
+            data_collector_dict={
+                NicInterfaceNameCollector: {
+                    "worker-0": {"net": {"0000:18:00.0": "eth_r0_p0"}, "rdma": {"0000:18:00.0": "roce_r0"}}
+                }
+            },
+            failed_msg=(
+                "worker-0: NicInterfaceNameTemplate 'spectrum-x-interface-names' is missing required "
+                "field(s): netDevicePrefix, railPciAddresses"
+            ),
         ),
     ]
 

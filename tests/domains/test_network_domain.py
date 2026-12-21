@@ -32,6 +32,7 @@ from in_cluster_checks.rules.network.ovs_validations import (
     VlanOvsAttachmentCheck,
 )
 from in_cluster_checks.rules.network.spectrum_x_nic_validations import AreNicInterfacesRenamedPerTemplate
+from in_cluster_checks.rules.network.sriov_validations import VerifySriovOperatorConfigured
 from in_cluster_checks.rules.network.whereabouts_validations import (
     WhereaboutsDuplicateIPAddresses,
     WhereaboutsExistingAllocations,
@@ -74,7 +75,7 @@ class TestNetworkRuleDomain:
         rules = domain.get_rule_classes()
 
         assert isinstance(rules, list)
-        assert len(rules) == 21
+        assert len(rules) == 22
         assert OvsInterfaceAndPortFound in rules
         assert OvsPhysicalPortHealthCheck in rules
         assert OvsBridgeInterfaceHealthCheck in rules
@@ -96,6 +97,7 @@ class TestNetworkRuleDomain:
         assert OvnGeneveTunnelLocalIp in rules
         assert VerifyDnsReachability in rules
         assert AreNicInterfacesRenamedPerTemplate in rules
+        assert VerifySriovOperatorConfigured in rules
 
     def test_verify_runs_validators(self):
         """Test that verify() runs validators on nodes."""

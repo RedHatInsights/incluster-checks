@@ -30,6 +30,7 @@ from in_cluster_checks.rules.network.ovs_validations import (
     VlanOvsAttachmentCheck,
 )
 from in_cluster_checks.rules.network.spectrum_x_nic_validations import AreNicInterfacesRenamedPerTemplate
+from in_cluster_checks.rules.network.sriov_validations import VerifySriovOperatorConfigured
 from in_cluster_checks.rules.network.whereabouts_validations import (
     WhereaboutsDuplicateIPAddresses,
     WhereaboutsExistingAllocations,
@@ -73,6 +74,7 @@ class NetworkValidationDomain(RuleDomain):
             DpuBondLacpHealth,
             OvnGeneveTunnelLocalIp,
             VerifyAllNNCPsAvailable,
+            VerifySriovOperatorConfigured,
             WhereaboutsDuplicateIPAddresses,
             WhereaboutsMissingPodrefs,
             WhereaboutsMissingAllocations,

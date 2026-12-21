@@ -371,7 +371,8 @@ class TestOperatorResourceLimit:
         assert self.operator.run_cmd(SafeCmdString("ping -c 1 host")) == (2, "", self.OC_THREAD_ERROR)
         assert self.operator.resource_limit_error is True
         assert self.operator.get_rule_log() == [
-            f"A process or thread could not be created for: ping -c 1 host\n{self.OC_THREAD_ERROR}"
+            "A process or thread could not be created for: ping -c 1 host\n"
+            "runtime/cgo: pthread_create failed: Resource temporarily unavailable"
         ]
 
     @pytest.mark.parametrize(

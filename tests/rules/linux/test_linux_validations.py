@@ -435,7 +435,7 @@ class TestYumlockFileCheck(RuleTestBase):
         )
     ]
 
-    scenario_failed = [
+    scenario_warning = [
         RuleScenarioParams(
             "yum.pid exists",
             {validation_cmd: CmdOutput(out="/var/run/yum.pid", return_code=0)},
@@ -454,9 +454,9 @@ class TestYumlockFileCheck(RuleTestBase):
     def test_scenario_passed(self, scenario_params, tested_object):
         RuleTestBase.test_scenario_passed(self, scenario_params, tested_object)
 
-    @pytest.mark.parametrize("scenario_params", scenario_failed)
-    def test_scenario_failed(self, scenario_params, tested_object):
-        RuleTestBase.test_scenario_failed(self, scenario_params, tested_object)
+    @pytest.mark.parametrize("scenario_params", scenario_warning)
+    def test_scenario_warning(self, scenario_params, tested_object):
+        RuleTestBase.test_scenario_warning(self, scenario_params, tested_object)
 
     @pytest.mark.parametrize("scenario_params", scenario_unexpected_system_output)
     def test_scenario_unexpected_system_output(self, scenario_params, tested_object):

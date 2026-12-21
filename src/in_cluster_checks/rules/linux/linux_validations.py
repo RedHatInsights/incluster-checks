@@ -403,9 +403,9 @@ class AreHugepagesIommuKernelArgsSet(Rule):
 
     def run_rule(self):
         cmdline = self.get_output_from_run_cmd(SafeCmdString("cat /proc/cmdline"))
-        cmdline_tokens = cmdline.split()
+        satisfied_args = self._get_satisfied_args(cmdline.split())
 
-        missing_args = [arg for arg in self.REQUIRED_KERNEL_ARGS if arg not in cmdline_tokens]
+        missing_args = [arg for arg in self.REQUIRED_KERNEL_ARGS if arg not in satisfied_args]
 
         if missing_args:
             return RuleResult.failed(
@@ -413,3 +413,43 @@ class AreHugepagesIommuKernelArgsSet(Rule):
             )
 
         return RuleResult.passed()
+
+    @staticmethod
+    def _get_satisfied_args(tokens: list[str]) -> set[str]:
+        """Return the required arguments that are effectively set, resolving order-dependent kernel semantics."""
+        satisfied = set(tokens)
+        satisfied.discard("module_blacklist=irdma")
+        satisfied.discard("hugepages=16")
+        satisfied.discard("intel_iommu=on")
+
+        blacklisted_modules: set[str] = set()
+        hugepage_counts: dict[str, str] = {}
+        current_size = None
+        default_size = None
+        intel_iommu_options: list[str] = []
+        pending_counts = []
+
+        for token in tokens:
+            key, _, value = token.partition("=")
+            if key == "module_blacklist":
+                blacklisted_modules.update(value.split(","))
+            elif key == "default_hugepagesz":
+                default_size = value
+            elif key == "hugepagesz":
+                current_size = value
+            elif key == "hugepages":
+                pending_counts.append((current_size, value))
+            elif key == "intel_iommu":
+                intel_iommu_options = value.split(",")
+
+        for size, count in pending_counts:
+            hugepage_counts[size or default_size or ""] = count
+
+        if "irdma" in blacklisted_modules:
+            satisfied.add("module_blacklist=irdma")
+        if hugepage_counts.get("1G") == "16":
+            satisfied.add("hugepages=16")
+        if "on" in intel_iommu_options:
+            satisfied.add("intel_iommu=on")
+
+        return satisfied

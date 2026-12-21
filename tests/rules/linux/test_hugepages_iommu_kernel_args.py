@@ -42,7 +42,55 @@ class TestAreHugepagesIommuKernelArgsSet(RuleTestBase):
         " intel_iommu=on pci=realloc=on"
     )
 
+    base_cmdline = "BOOT_IMAGE=/vmlinuz root=UUID=abc123 rw"
+
+    cmdline_blacklist_list = (
+        base_cmdline + " module_blacklist=foo,irdma,bar default_hugepagesz=1G hugepagesz=1G hugepages=16"
+        " intel_iommu=on iommu=pt pci=realloc=on"
+    )
+
+    cmdline_iommu_off_then_on = (
+        base_cmdline + " intel_iommu=off module_blacklist=irdma default_hugepagesz=1G hugepagesz=1G hugepages=16"
+        " intel_iommu=on iommu=pt pci=realloc=on"
+    )
+
+    cmdline_iommu_on_then_off = (
+        base_cmdline + " module_blacklist=irdma default_hugepagesz=1G hugepagesz=1G hugepages=16"
+        " intel_iommu=on iommu=pt pci=realloc=on intel_iommu=off"
+    )
+
+    cmdline_hugepages_wrong_size = (
+        base_cmdline + " module_blacklist=irdma default_hugepagesz=1G hugepagesz=1G hugepagesz=2M hugepages=16"
+        " intel_iommu=on iommu=pt pci=realloc=on"
+    )
+
+    cmdline_hugepages_other_size_first = (
+        base_cmdline + " module_blacklist=irdma default_hugepagesz=1G hugepagesz=2M hugepages=512"
+        " hugepagesz=1G hugepages=16 intel_iommu=on iommu=pt pci=realloc=on"
+    )
+
+    cmdline_hugepages_default_size = (
+        base_cmdline + " module_blacklist=irdma default_hugepagesz=1G hugepages=16 hugepagesz=1G"
+        " intel_iommu=on iommu=pt pci=realloc=on"
+    )
+
     scenario_passed = [
+        RuleScenarioParams(
+            "module_blacklist given as a comma-separated list",
+            {validation_cmd: CmdOutput(cmdline_blacklist_list)},
+        ),
+        RuleScenarioParams(
+            "intel_iommu=off overridden by a later intel_iommu=on",
+            {validation_cmd: CmdOutput(cmdline_iommu_off_then_on)},
+        ),
+        RuleScenarioParams(
+            "hugepages=16 paired with 1G after another size",
+            {validation_cmd: CmdOutput(cmdline_hugepages_other_size_first)},
+        ),
+        RuleScenarioParams(
+            "hugepages=16 applies to the default size 1G",
+            {validation_cmd: CmdOutput(cmdline_hugepages_default_size)},
+        ),
         RuleScenarioParams(
             "all required kernel arguments present",
             {validation_cmd: CmdOutput(cmdline_all_args_present)},
@@ -73,6 +121,22 @@ class TestAreHugepagesIommuKernelArgsSet(RuleTestBase):
             failed_msg=(
                 "Missing required kernel arguments for Spectrum-X (99-kernel-args-hugepages):"
                 " ['iommu=pt']"
+            ),
+        ),
+        RuleScenarioParams(
+            "intel_iommu=on overridden by a later intel_iommu=off",
+            {validation_cmd: CmdOutput(cmdline_iommu_on_then_off)},
+            failed_msg=(
+                "Missing required kernel arguments for Spectrum-X (99-kernel-args-hugepages):"
+                " ['intel_iommu=on']"
+            ),
+        ),
+        RuleScenarioParams(
+            "hugepages=16 applies to 2M, not 1G",
+            {validation_cmd: CmdOutput(cmdline_hugepages_wrong_size)},
+            failed_msg=(
+                "Missing required kernel arguments for Spectrum-X (99-kernel-args-hugepages):"
+                " ['hugepages=16']"
             ),
         ),
     ]

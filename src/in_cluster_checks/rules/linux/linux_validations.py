@@ -368,5 +368,12 @@ class YumlockFileCheck(Rule):
 
         if return_code == 2:
             return RuleResult.passed()
+        elif return_code == 0:
+            return RuleResult.failed("/var/run/yum.pid file exists, yum process may be in hung status")
         else:
-            return RuleResult.warning("/var/run/yum.pid file exists, yum process may be in hung status")
+            raise UnExpectedSystemOutput(
+                ip=self.get_host_ip(),
+                cmd="ls /var/run/yum.pid",
+                output=output,
+                message=f"Unexpected ls return code: {return_code}",
+            )

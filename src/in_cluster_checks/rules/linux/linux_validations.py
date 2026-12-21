@@ -413,4 +413,3 @@ class AreHugepagesIommuKernelArgsSet(Rule):
             )
 
         return RuleResult.passed()
-

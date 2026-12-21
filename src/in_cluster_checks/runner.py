@@ -17,6 +17,7 @@ from in_cluster_checks.core.domain import RuleDomain
 from in_cluster_checks.core.executor import NodeExecutor
 from in_cluster_checks.core.executor_factory import NodeExecutorFactory
 from in_cluster_checks.core.printer import StructedPrinter
+from in_cluster_checks.core.process_limits import limit_go_threads
 from in_cluster_checks.utils.enums import Status
 
 
@@ -56,6 +57,9 @@ class InClusterCheckRunner:
             max_workers: Maximum number of concurrent workers for parallel execution
             domain_package: Python package path for domain discovery
             light_run: Enable light-run mode (exclude resource-intensive rules, default: False)
+
+        Raises:
+            ValueError: If max_workers is less than 1.
         """
         if namespace_user_provided is None:
             namespace_user_provided = bool(namespace)
@@ -170,12 +174,25 @@ class InClusterCheckRunner:
         """
         Run complete in-cluster check workflow.
 
+        While the run is in progress, GOMAXPROCS is set in os.environ (unless already set), so
+        the oc processes start fewer threads. It is removed when the run ends.
+
         Args:
             output_path: Full path where output will be saved
 
         Returns:
             Path to generated output file
+
+        Raises:
+            Exception: The error from disconnect_all() or delete_namespace() when one of them raises
+                after a successful run (the output is already written and both steps still run).
+            ExceptionGroup: When both of them raise after a successful run.
         """
+        with limit_go_threads():
+            return self._run_checks(output_path)
+
+    def _run_checks(self, output_path: Path) -> str:
+        """Build executors, run all domains, write the output and clean up."""
         self.logger.info("Starting direct in-cluster rule checks")
 
         # 1. Build node executors
@@ -186,6 +203,7 @@ class InClusterCheckRunner:
         # 2. Ensure namespace exists (creates if needed, only for default namespace)
         self.factory.ensure_namespace()
 
+        run_failed = False
         try:
             # 3. Validate namespace permissions before attempting connections
             self.factory.validate_namespace_permissions()
@@ -207,9 +225,6 @@ class InClusterCheckRunner:
                 domain_result = domain.verify(self.node_executors)
                 results.append(domain_result)
 
-            # Clear data collector cache after all domains complete
-            DataCollectorRunner.clear_data_collector_cache()
-
             # 8. Aggregate and format results
             reports = StructedPrinter.format_results(results, rule_component_map)
 
@@ -225,10 +240,34 @@ class InClusterCheckRunner:
 
             return str(output_path)
 
+        except BaseException:
+            run_failed = True
+            raise
+
         finally:
-            # 11. Cleanup: disconnect from all nodes, then delete namespace if we created it
+            # 11. Cleanup: disconnect from all nodes, then delete namespace if we created it.
+            # Every step runs even if an earlier one fails, so the namespace is deleted even if
+            # disconnect fails. Cleanup errors are raised only after a successful run, so they
+            # never replace the run's own error. A flag is used instead of sys.exc_info(), which
+            # would also see an exception the caller is handling around run().
+            # Clear the data collector cache on every exit, so a later run never reuses it.
+            DataCollectorRunner.clear_data_collector_cache()
+            cleanup_errors: list[Exception] = []
             if self.factory:
-                self.factory.disconnect_all()
-                self.factory.delete_namespace()
+                try:
+                    self.factory.disconnect_all()
+                except Exception as e:
+                    self.logger.warning(f"Failed to disconnect from all nodes: {e}")
+                    cleanup_errors.append(e)
+                try:
+                    self.factory.delete_namespace()
+                except Exception as e:
+                    self.logger.warning(f"Failed to delete namespace: {e}")
+                    cleanup_errors.append(e)
 
             self.logger.info("Direct in-cluster rule checks completed")
+            if cleanup_errors and not run_failed:
+                if len(cleanup_errors) == 1:
+                    raise cleanup_errors[0]
+                details = "; ".join(f"{type(e).__name__}: {e}" for e in cleanup_errors)
+                raise ExceptionGroup(f"Cleanup failed: {details}", cleanup_errors)

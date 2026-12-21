@@ -95,6 +95,8 @@ class NodeExecutor:
 
     # Default pod timeout: 4 hours (prevents orphaned pods from Ctrl+C interruptions)
     DEFAULT_POD_TIMEOUT_HOURS = 4
+    CONNECT_TIMEOUT_SECONDS = 60 * 3
+    POD_START_WAIT_SECONDS = 5
 
     def __init__(
         self,
@@ -166,7 +168,7 @@ class NodeExecutor:
         pod_id = f"{self.node_name}-debug-{uuid.uuid4().hex[:8]}"
 
         try:
-            with oc.timeout(60 * 3):  # 3 minute timeout (was 30 minutes)
+            with oc.timeout(self.CONNECT_TIMEOUT_SECONDS):
                 # Get debug pod spec using `oc debug` - explicitly specify namespace
                 result = oc.invoke("debug", [f"node/{self.node_name}", "-o", "json", f"--namespace={self.namespace}"])
                 json_pod = json.loads(result.out())
@@ -187,10 +189,13 @@ class NodeExecutor:
                 # Create the pod
                 oc.create(json.dumps(json_pod))
 
-            # Wait for pod to be ready
-            time.sleep(5)  # Increased from 2 to 5 seconds to ensure pod is ready
-
+            # Keep the pod name as soon as the pod exists, so close_connection() can delete it
+            # even if the wait below is interrupted (e.g. Ctrl+C)
             self._pod_id = pod_id
+
+            # Wait for pod to be ready
+            time.sleep(self.POD_START_WAIT_SECONDS)
+
             self.logger.debug(f"Created debug pod {pod_id} for node {self.node_name}")
 
         except Exception as e:
@@ -314,15 +319,16 @@ class NodeExecutor:
             try:
                 with oc.timeout(60):
                     with oc.project(self.namespace):
-                        # Find pod by name and delete it
-                        pod_obj = list(filter(lambda p: p.name() == self._pod_id, oc.get_pods_by_node(self.node_name)))[
-                            0
-                        ]
-                        # Force delete debug pods (they may be stuck/orphaned)
-                        # Using grace_period=0 immediately removes from API server
-                        oc.delete(pod_obj, cmd_args=["--grace-period=0", "--force"])
+                        pods = [pod for pod in oc.get_pods_by_node(self.node_name) if pod.name() == self._pod_id]
+                        if pods:
+                            # Force delete debug pods (they may be stuck/orphaned)
+                            # Using grace_period=0 immediately removes from API server
+                            oc.delete(pods[0], cmd_args=["--grace-period=0", "--force"])
 
-                self.logger.info(f"Deleted debug pod {self._pod_id} for node {self.node_name}")
+                if pods:
+                    self.logger.info(f"Deleted debug pod {self._pod_id} for node {self.node_name}")
+                else:
+                    self.logger.info(f"Debug pod {self._pod_id} for node {self.node_name} was already deleted")
             except Exception as e:
                 self.logger.warning(f"Failed to delete debug pod {self._pod_id}: {e}")
             finally:

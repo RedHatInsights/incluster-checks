@@ -364,12 +364,20 @@ class YumlockFileCheck(Rule):
 
     def run_rule(self):
         # Verify yum.pid file exists or not
-        return_code, output, err = self.run_cmd(SafeCmdString("ls /var/run/yum.pid"))
+        cmd = SafeCmdString("ls /var/run/yum.pid")
+        return_code, output, err = self.run_cmd(cmd)
 
         if return_code == 2:
             return RuleResult.passed()
-        else:
+        elif return_code == 0:
             return RuleResult.warning("/var/run/yum.pid file exists, yum process may be in hung status")
+        else:
+            raise UnExpectedSystemOutput(
+                ip=self.get_host_ip(),
+                cmd=cmd,
+                output=f"stdout: {output}, stderr: {err}",
+                message=f"Unexpected ls return code: {return_code}",
+            )
 
 
 class AreHugepagesIommuKernelArgsSet(Rule):
@@ -405,3 +413,4 @@ class AreHugepagesIommuKernelArgsSet(Rule):
             )
 
         return RuleResult.passed()
+

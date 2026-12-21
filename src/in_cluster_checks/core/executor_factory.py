@@ -7,7 +7,7 @@ Provides centralized creation and management of NodeExecutor instances.
 
 import json
 import logging
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
 from typing import Dict, List
 
 try:
@@ -17,6 +17,7 @@ except ImportError:
 
 from in_cluster_checks import global_config
 from in_cluster_checks.core.executor import NodeExecutor
+from in_cluster_checks.core.parallel_runner import ParallelRunner
 from in_cluster_checks.utils.enums import Objectives
 from in_cluster_checks.utils.parsing_utils import get_node_role_labels
 
@@ -31,6 +32,10 @@ class NodeExecutorFactory:
     - Creates NodeExecutor for each node
     - Stores executors in a dictionary for access by validators
     """
+
+    # How long an interrupted connect_all() waits for connects already started:
+    # one node connect (oc timeout plus pod start wait) with a margin
+    CONNECT_INTERRUPT_WAIT_SECONDS = NodeExecutor.CONNECT_TIMEOUT_SECONDS + NodeExecutor.POD_START_WAIT_SECONDS + 15
 
     # Mapping from node role labels (node-role.kubernetes.io/*) to Objectives
     ROLE_LABEL_MAPPING = {
@@ -236,8 +241,8 @@ class NodeExecutorFactory:
                 "name": namespace,
                 "labels": {
                     "pod-security.kubernetes.io/enforce": "privileged",
-                    "pod-security.kubernetes.io/audit": "restricted",
-                    "pod-security.kubernetes.io/warn": "restricted",
+                    "pod-security.kubernetes.io/audit": "privileged",
+                    "pod-security.kubernetes.io/warn": "privileged",
                     "created-by": "in-cluster-checks",
                 },
             },
@@ -299,29 +304,37 @@ class NodeExecutorFactory:
             self.logger.error(error_msg)
             raise RuntimeError(error_msg)
 
-    def _run_on_all_nodes(self, action, action_name):
+    def _run_on_all_nodes(self, action, action_name, interrupt_wait_timeout=None, fallback_in_current_thread=False):
         """Run an action on all node executors in parallel.
 
         Args:
             action: Callable(node_name, executor) to run on each node.
             action_name: Human-readable name for logging (e.g., "Connection", "Disconnect").
+            interrupt_wait_timeout: If set, on interrupt wait up to this many seconds for actions
+                already started before re-raising.
+            fallback_in_current_thread: If True, run the actions one by one in this thread when no
+                thread can be started, instead of raising.
         """
         self.logger.info(f"{action_name}: {len(self._host_executors_dict)} nodes in parallel...")
 
-        with ThreadPoolExecutor(max_workers=global_config.max_workers) as pool:
-            futures = {
-                pool.submit(action, node_name, node_executor): node_name
-                for node_name, node_executor in self._host_executors_dict.items()
-            }
+        results = []
+        results_lock = threading.Lock()
 
-            successful = 0
-            failed = 0
-            for future in as_completed(futures):
-                success = future.result()
-                if success:
-                    successful += 1
-                else:
-                    failed += 1
+        def run_action(item):
+            node_name, node_executor = item
+            success = action(node_name, node_executor)
+            with results_lock:
+                results.append(bool(success))
+
+        ParallelRunner.run_bounded(
+            list(self._host_executors_dict.items()),
+            run_action,
+            interrupt_wait_timeout=interrupt_wait_timeout,
+            fallback_in_current_thread=fallback_in_current_thread,
+        )
+
+        successful = results.count(True)
+        failed = len(self._host_executors_dict) - successful
 
         self.logger.info(f"{action_name} complete: {successful} successful, {failed} failed")
 
@@ -338,7 +351,9 @@ class NodeExecutorFactory:
                 self.logger.error(f"Failed to connect to {node_name}: {e}")
                 return False
 
-        self._run_on_all_nodes(connect_node, "Connection")
+        # On interrupt, wait for connects already started so every created pod has its
+        # name set before cleanup runs (otherwise close_connection() skips it).
+        self._run_on_all_nodes(connect_node, "Connection", interrupt_wait_timeout=self.CONNECT_INTERRUPT_WAIT_SECONDS)
 
     def disconnect_all(self):
         """Disconnect from all nodes (delete debug pods) in parallel."""
@@ -352,4 +367,5 @@ class NodeExecutorFactory:
                 self.logger.warning(f"Failed to disconnect from {node_name}: {e}")
                 return False
 
-        self._run_on_all_nodes(disconnect_node, "Disconnect")
+        # Cleanup must finish: if no thread can be started, disconnect the nodes one by one in this thread
+        self._run_on_all_nodes(disconnect_node, "Disconnect", fallback_in_current_thread=True)

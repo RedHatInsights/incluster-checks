@@ -23,6 +23,8 @@ Rules are organized by topic into domains (hardware, network, linux, storage).
 **Prerequisites:**
 - Python >= 3.12
 - pip (Python package installer)
+- A process/thread limit of at least 2048 for the run (the Podman default `--pids-limit`).
+  See [Process and thread limit](#process-and-thread-limit).
 
 ### Connected Environment
 
@@ -107,8 +109,99 @@ in-cluster-checks --help
 
 
 **Notes:** 
-- To control execution performance, use `--max-workers` to set the maximum number of parallel workers (default: 50).
 - When using `--namespace`, ensure you have permissions to create debug pods in the specified namespace.
+
+### Process and thread limit
+
+A run starts many `oc` processes in parallel and needs a limit of at least **2048 processes/threads**.
+in-cluster-checks sets `GOMAXPROCS=4` for these `oc` processes during the run. If `GOMAXPROCS` is
+already set in your environment, that value is kept, and a high value (or `off`) makes the run need
+far more than 2048; leave it unset.
+
+Default limits:
+
+| Where the run starts | Limit that applies | Default |
+|---|---|---|
+| Podman container (root, or rootless with cgroup v2 such as RHEL 9) | container `pids.max` (`--pids-limit`) | 2048 |
+| Rootless Podman with cgroup v1 (RHEL 8 default) | `--pids-limit` is ignored; the user's `ulimit -u` applies | half of `kernel.threads-max` (scales with RAM, usually tens of thousands or more) |
+| Directly on a host (pip install) | the user's `ulimit -u` and the user's systemd slice `TasksMax` | half of `kernel.threads-max`, and a share of it for `TasksMax` |
+| Pod on OpenShift | kubelet `podPidsLimit` (for the whole pod) | 4096 |
+
+`ulimit -u` and `TasksMax` count every process and thread of the user on the host, and concurrent runs
+in the same container share its limit, so each concurrent run needs its own share.
+
+#### How a low limit shows up
+
+The run continues and exits with the usual code, but some results are missing:
+
+- **Log:** `WARNING ... Could not start a new thread (can't start new thread); continuing with N thread(s).`
+  The run uses fewer parallel threads, so it is slower.
+- **JSON:** results of the affected nodes have:
+  ```json
+  "status": "skip",
+  "message": "Unexpected error (details in the .json file)",
+  "problem_type": "NOT_PERFORMED",
+  "exception": "... BlockingIOError: [Errno 11] Resource temporarily unavailable"
+  ```
+  The rule's overall `status` can still be `pass` when other nodes passed, so check the node results.
+  An `oc` process that cannot start its own threads fails with `runtime/cgo: pthread_create failed:
+  Resource temporarily unavailable` and `SIGABRT`.
+- If not even one thread can be started, the run fails with `RuntimeError: can't start new thread`.
+
+To search the output:
+
+```bash
+grep -c -E "Errno 11|Resource temporarily unavailable|pthread_create failed|can't start new thread" cluster-checks.json
+```
+
+#### Check and raise the limit
+
+**Podman container (cgroup v2):**
+
+```bash
+podman info --format 'cgroups={{.Host.CgroupsVersion}} rootless={{.Host.Security.Rootless}}'
+# Limit and how often it was reached, while the container runs (replace <container>):
+podman exec <container> cat /sys/fs/cgroup/pids.max /sys/fs/cgroup/pids.events
+```
+
+A `max` count above 0 in `pids.events` means the limit was reached. Raise it with `--pids-limit`
+on `podman run` (for example `--pids-limit=4096`), or set `pids_limit` in `containers.conf`.
+
+**Rootless Podman with cgroup v1 (RHEL 8):** `--pids-limit` is ignored (Podman prints a warning).
+The limit is `ulimit -u` of the user:
+
+```bash
+podman run --rm --entrypoint sh <image> -c 'ulimit -u'   # limit inside the container
+ps -L -u "$(id -u)" --no-headers | wc -l                 # threads the user already runs on the host
+```
+
+Raise it with `--ulimit nproc=4096:4096` on `podman run`. This works only up to the user's hard limit
+(`ulimit -Hu`); above it, see the next item.
+
+**Directly on a host:**
+
+```bash
+ulimit -u; ulimit -Hu                                  # soft and hard limit
+systemctl show "user-$(id -u).slice" -p TasksMax       # systemd limit for the user
+ps -L -u "$(id -u)" --no-headers | wc -l               # threads the user already runs
+```
+
+- Raise the soft limit for the current shell, up to the hard limit: `ulimit -u 4096`.
+- Above the hard limit (requires root): create `/etc/security/limits.d/90-nproc.conf` with
+  `<user> soft nproc 4096` and `<user> hard nproc 4096`, then log in again.
+- If `TasksMax` is the lower one (requires root): `systemctl set-property user-<uid>.slice TasksMax=8192`.
+
+A cgroup limit logs `fork rejected by pids controller` in `dmesg`; `ulimit -u` logs nothing.
+
+**Pod on OpenShift:** the default `podPidsLimit` is 4096. Check it on the node that ran the pod:
+
+```bash
+oc debug node/<node-name> -- chroot /host grep -i podPidsLimit /etc/kubernetes/kubelet.conf
+```
+
+If it was lowered below 2048, raise it with a `KubeletConfig` (`spec.kubeletConfig.podPidsLimit`) for the
+machine config pool. WARNING: the Machine Config Operator applies it by draining and rebooting the nodes of
+the pool one by one; plan a maintenance window, and preview with `oc apply --dry-run=server -f <file>`.
 
 
 

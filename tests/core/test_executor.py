@@ -94,6 +94,43 @@ class TestNodeExecutor:
         assert executor.is_connected is False
 
     @patch('in_cluster_checks.core.executor.oc')
+    @patch('in_cluster_checks.core.executor.atexit')
+    @patch('in_cluster_checks.core.executor.time')
+    def test_connect_after_earlier_failure_is_logged_as_retry(self, mock_time, mock_atexit, mock_oc, caplog):
+        """Test that a node counted as failed by the connect summary says so when a later connect succeeds."""
+        mock_result = Mock()
+        mock_result.out.return_value = json.dumps({"metadata": {"name": "temp", "namespace": "default"}, "spec": {}})
+        mock_oc.invoke.side_effect = [Exception("Connection failed"), mock_result]
+        executor = NodeExecutor("test-node", "192.168.1.10")
+
+        with pytest.raises(HostNotReachable):
+            executor.connect()
+        with caplog.at_level(logging.INFO):
+            executor.connect()
+
+        assert executor.is_connected is True
+        assert f"Connected to test-node on retry: debug pod {executor._pod_id}" in caplog.text
+        assert "Debug pod created for node" not in caplog.text
+
+    @patch('in_cluster_checks.core.executor.oc')
+    @patch('in_cluster_checks.core.executor.atexit')
+    @patch('in_cluster_checks.core.executor.time')
+    def test_reconnect_after_success_is_not_logged_as_retry(self, mock_time, mock_atexit, mock_oc, caplog):
+        """Test that only a connect after a failed connect is called a retry."""
+        mock_result = Mock()
+        mock_result.out.return_value = json.dumps({"metadata": {"name": "temp", "namespace": "default"}, "spec": {}})
+        mock_oc.invoke.return_value = mock_result
+        executor = NodeExecutor("test-node", "192.168.1.10")
+
+        with caplog.at_level(logging.INFO):
+            executor.connect()
+            executor.is_connected = False
+            executor.connect()
+
+        assert "on retry" not in caplog.text
+        assert caplog.text.count("Debug pod created for node test-node") == 2
+
+    @patch('in_cluster_checks.core.executor.oc')
     @patch('in_cluster_checks.core.executor.time')
     def test_generate_debug_pod_creates_unique_id(self, mock_time, mock_oc):
         """Test that debug pod gets unique ID."""
@@ -292,15 +329,235 @@ class TestNodeExecutor:
         executor.is_connected = True
         executor._pod_id = "old-pod"
 
-        # Mock close and connect
-        with patch.object(executor, 'close_connection') as mock_close, \
+        # Mock pod deletion and connect
+        with patch.object(executor, '_delete_pod') as mock_delete, \
              patch.object(executor, 'connect') as mock_connect:
             executor.reconnect()
 
-            mock_close.assert_called_once()
+            mock_delete.assert_called_once()
             mock_connect.assert_called_once()
             assert executor.is_connected is False
             assert executor._pod_id is None
+
+    @patch('in_cluster_checks.core.executor.oc')
+    @patch('in_cluster_checks.core.executor.atexit')
+    def test_reconnect_does_not_block_later_connects(self, mock_atexit, mock_oc):
+        """Reconnect deletes the old pod without close_connection(), so the executor can still connect."""
+        executor = NodeExecutor("test-node", "192.168.1.10")
+        executor.is_connected = True
+        executor._pod_id = "old-pod"
+        old_pod = Mock()
+        old_pod.name.return_value = "old-pod"
+        mock_oc.get_pods_by_node.return_value = [old_pod]
+
+        with patch.object(executor, '_generate_debug_pod', side_effect=lambda: setattr(executor, '_pod_id', 'new-pod')):
+            executor.reconnect()
+
+        mock_oc.delete.assert_called_once_with(old_pod, cmd_args=['--grace-period=0', '--force'])
+        assert executor._closed is False
+        assert executor.is_connected is True
+        assert executor._pod_id == "new-pod"
+
+    @patch('in_cluster_checks.core.executor.oc')
+    @patch('in_cluster_checks.core.executor.atexit')
+    def test_reconnect_keeps_old_pod_that_could_not_be_deleted(self, mock_atexit, mock_oc):
+        """A failed delete of the old pod during reconnect(): close_connection() deletes both pods."""
+        executor = NodeExecutor("test-node", "192.168.1.10")
+        executor.is_connected = True
+        executor._pod_id = "old-pod"
+        mock_oc.get_pods_by_node.side_effect = Exception("API server unavailable")
+
+        with patch.object(executor, '_generate_debug_pod', side_effect=lambda: setattr(executor, '_pod_id', 'new-pod')):
+            executor.reconnect()
+
+        assert executor.is_connected is True
+        assert executor._pod_id == "new-pod"
+        assert executor._undeleted_pod_ids == ["old-pod"]
+
+        pods = {name: Mock(**{"name.return_value": name}) for name in ("old-pod", "new-pod")}
+        mock_oc.get_pods_by_node.side_effect = None
+        mock_oc.get_pods_by_node.return_value = list(pods.values())
+
+        assert executor.close_connection() is True
+
+        deleted = [c.args[0] for c in mock_oc.delete.call_args_list]
+        assert deleted == [pods["new-pod"], pods["old-pod"]]
+        assert executor._undeleted_pod_ids == []
+        assert executor._pod_id is None
+
+    @patch('in_cluster_checks.core.executor.oc')
+    def test_close_connection_keeps_old_pod_that_still_cannot_be_deleted(self, mock_oc):
+        """An old pod that close_connection() cannot delete either: kept, and False is returned."""
+        executor = NodeExecutor("test-node", "192.168.1.10")
+        executor._undeleted_pod_ids = ["old-pod"]
+        mock_oc.get_pods_by_node.side_effect = Exception("API server unavailable")
+
+        assert executor.close_connection() is False
+        assert executor._undeleted_pod_ids == ["old-pod"]
+
+        mock_oc.get_pods_by_node.side_effect = None
+        mock_oc.get_pods_by_node.return_value = []
+
+        assert executor.close_connection() is True
+        assert executor._undeleted_pod_ids == []
+
+    def test_close_connection_keeps_pod_name_appended_during_cleanup(self):
+        """A pod name reconnect() appends while close_connection() deletes old pods is not overwritten."""
+        executor = NodeExecutor("test-node", "192.168.1.10")
+        executor._undeleted_pod_ids = ["old-pod"]
+
+        def delete(pod_id):
+            if pod_id == "old-pod":
+                executor._undeleted_pod_ids.append("late-pod")  # reconnect() failed to delete its old pod
+                return True
+            return False  # late-pod cannot be deleted either
+
+        with patch.object(executor, '_delete_pod_by_name', side_effect=delete):
+            assert executor.close_connection() is False
+
+        assert executor._undeleted_pod_ids == ["late-pod"]
+
+    def test_overlapping_close_connections_delete_each_old_pod_once(self):
+        """Two close_connection() calls at once (atexit handler and cleanup worker): no pod deleted twice."""
+        executor = NodeExecutor("test-node", "192.168.1.10")
+        pod_ids = [f"old-pod-{i}" for i in range(20)]
+        executor._undeleted_pod_ids = list(pod_ids)
+        deleted = []
+        deleted_lock = threading.Lock()
+
+        def delete(pod_id):
+            time.sleep(0.01)  # let the other call run in between
+            with deleted_lock:
+                deleted.append(pod_id)
+            return True
+
+        with patch.object(executor, '_delete_pod_by_name', side_effect=delete):
+            results = []
+            threads = [threading.Thread(target=lambda: results.append(executor.close_connection())) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(5)
+
+        assert results == [True, True]
+        assert sorted(deleted) == sorted(pod_ids)
+        assert executor._undeleted_pod_ids == []
+
+    @patch('in_cluster_checks.core.executor.oc')
+    def test_no_new_pod_after_close_connection(self, mock_oc):
+        """After the cleanup, a command from a worker still running raises instead of creating a new pod."""
+        executor = NodeExecutor("test-node", "192.168.1.10")
+        executor.is_connected = True
+        executor._pod_id = "test-pod"
+        mock_pod = Mock()
+        mock_pod.name.return_value = "test-pod"
+        mock_oc.get_pods_by_node.return_value = [mock_pod]
+
+        assert executor.close_connection() is True
+
+        with pytest.raises(HostNotReachable, match="Disconnected"):
+            executor.execute_cmd(SafeCmdString("echo test"))
+        with pytest.raises(HostNotReachable, match="Disconnected"):
+            executor.reconnect()
+        mock_oc.create.assert_not_called()
+
+    @patch('in_cluster_checks.core.executor.oc')
+    def test_pod_not_found_after_close_connection_does_not_reconnect(self, mock_oc):
+        """A command that finds its pod deleted by the cleanup does not recreate it."""
+        executor = NodeExecutor("test-node", "192.168.1.10")
+        executor.is_connected = True
+        executor._pod_id = "test-pod"
+
+        def close_while_running(*args, **kwargs):
+            executor._closed = True  # close_connection() ran while the command was running
+            raise Exception("Error from server (NotFound): pods not found")
+
+        mock_oc.invoke.side_effect = close_while_running
+
+        with pytest.raises(HostNotReachable, match="Disconnected"):
+            executor.execute_cmd(SafeCmdString("echo test"))
+        mock_oc.create.assert_not_called()
+
+    def test_close_connection_during_connect_deletes_the_new_pod(self):
+        """close_connection() that runs while connect() creates the pod: the new pod is deleted."""
+        executor = NodeExecutor("test-node", "192.168.1.10")
+
+        def create_pod_while_closing():
+            executor._pod_id = "new-pod"
+            executor._closed = True  # close_connection() ran before the pod name was set
+
+        with patch.object(executor, '_generate_debug_pod', side_effect=create_pod_while_closing), \
+             patch.object(executor, '_delete_pod') as mock_delete:
+            with pytest.raises(HostNotReachable, match="Disconnected"):
+                executor.connect()
+
+        mock_delete.assert_called_once()
+        assert executor.is_connected is False
+
+    @patch('in_cluster_checks.core.executor.atexit')
+    def test_close_connection_during_connect_retries_failed_delete_at_exit(self, mock_atexit):
+        """A new pod that cannot be deleted after close_connection(): kept for another attempt at exit."""
+        executor = NodeExecutor("test-node", "192.168.1.10")
+
+        def create_pod_while_closing():
+            executor._pod_id = "new-pod"
+            executor._closed = True
+
+        with patch.object(executor, '_generate_debug_pod', side_effect=create_pod_while_closing), \
+             patch.object(executor, '_delete_pod', return_value=False):
+            with pytest.raises(HostNotReachable, match="Disconnected"):
+                executor.connect()
+
+        mock_atexit.register.assert_called_once_with(executor.close_connection)
+        assert executor._pod_id == "new-pod"
+        assert executor._closed is True
+        assert executor.is_connected is False
+
+    def test_close_connection_deletes_pod_during_connect_is_not_logged_as_failure(self, caplog):
+        """close_connection() that deletes the new pod before connect() checks it: no 'Failed to create' error."""
+        executor = NodeExecutor("test-node", "192.168.1.10")
+
+        def pod_deleted_by_cleanup():
+            executor._closed = True  # close_connection() ran and deleted the pod just created
+            executor._pod_id = None
+
+        with patch.object(executor, '_generate_debug_pod', side_effect=pod_deleted_by_cleanup), \
+             caplog.at_level(logging.INFO):
+            with pytest.raises(HostNotReachable, match="Disconnected"):
+                executor.connect()
+
+        assert "Failed to create debug pod" not in caplog.text
+        assert "not kept: the cleanup ran while it was being created" in caplog.text
+        assert executor._connect_failed is False
+        assert executor.is_connected is False
+
+    @patch('in_cluster_checks.core.executor.oc')
+    def test_close_connection_after_pod_read_leaves_executor_disconnected(self, mock_oc):
+        """close_connection() that clears the pod after connect() read it: connect() does not stay connected."""
+        executor = NodeExecutor("test-node", "192.168.1.10")
+        mock_oc.get_pods_by_node.return_value = []
+
+        class PodIdClearedAfterRead:
+            """Returns the new pod name once, then runs close_connection() as the cleanup thread would."""
+
+            def __get__(self, obj, objtype=None):
+                value = obj.__dict__.get("_pod_id")
+                if value == "new-pod" and not obj._closed:
+                    obj.close_connection()
+                return value
+
+            def __set__(self, obj, value):
+                obj.__dict__["_pod_id"] = value
+
+        def create_pod():
+            executor._pod_id = "new-pod"
+
+        with patch.object(NodeExecutor, '_pod_id', PodIdClearedAfterRead(), create=True), \
+             patch.object(executor, '_generate_debug_pod', side_effect=create_pod):
+            with pytest.raises(HostNotReachable, match="Disconnected"):
+                executor.connect()
+
+        assert executor.is_connected is False
 
     @patch('in_cluster_checks.core.executor.oc')
     def test_close_connection_success(self, mock_oc):
@@ -315,7 +572,7 @@ class TestNodeExecutor:
         mock_pod.name.return_value = "test-pod"
         mock_oc.get_pods_by_node.return_value = [mock_pod]
 
-        executor.close_connection()
+        assert executor.close_connection() is True
 
         assert executor.is_connected is False
         assert executor._pod_id is None
@@ -334,13 +591,40 @@ class TestNodeExecutor:
         mock_oc.get_pods_by_node.return_value = [other_pod]
 
         with caplog.at_level(logging.INFO):
-            executor.close_connection()
+            assert executor.close_connection() is True
 
         mock_oc.delete.assert_not_called()
         assert "Debug pod test-pod for node test-node was already deleted" in caplog.text
         assert "Failed to delete debug pod" not in caplog.text
         assert executor.is_connected is False
         assert executor._pod_id is None
+
+    @patch('in_cluster_checks.core.executor.oc')
+    def test_close_connection_pod_deleted_after_listing(self, mock_oc, caplog):
+        """A pod deleted by another cleanup between the listing and the delete: treated as already deleted."""
+        executor = NodeExecutor("test-node", "192.168.1.10")
+        executor._pod_id = "test-pod"
+        mock_pod = Mock()
+        mock_pod.name.return_value = "test-pod"
+        mock_oc.get_pods_by_node.return_value = [mock_pod]
+        mock_oc.delete.side_effect = Exception('Error from server (NotFound): pods "test-pod" not found')
+
+        with caplog.at_level(logging.INFO):
+            assert executor.close_connection() is True
+
+        assert "Debug pod test-pod for node test-node was already deleted" in caplog.text
+        assert "Failed to delete debug pod" not in caplog.text
+        assert executor._pod_id is None
+
+    @patch('in_cluster_checks.core.executor.oc')
+    def test_close_connection_not_found_from_listing_is_a_failure(self, mock_oc):
+        """NotFound while listing pods (e.g. the namespace is gone) is not proof the pod was deleted."""
+        executor = NodeExecutor("test-node", "192.168.1.10")
+        executor._pod_id = "test-pod"
+        mock_oc.get_pods_by_node.side_effect = Exception('Error from server (NotFound): namespaces "x" not found')
+
+        assert executor.close_connection() is False
+        assert executor._pod_id == "test-pod"
 
     @patch('in_cluster_checks.core.executor.oc')
     def test_close_connection_failure(self, mock_oc):
@@ -353,9 +637,18 @@ class TestNodeExecutor:
         mock_oc.get_pods_by_node.side_effect = Exception("Delete failed")
 
         # Should not raise exception
-        executor.close_connection()
+        assert executor.close_connection() is False
 
         assert executor.is_connected is False
+        assert executor._pod_id == "test-pod"
+
+        # The pod name is kept, so a later close_connection() deletes the pod
+        mock_pod = Mock()
+        mock_pod.name.return_value = "test-pod"
+        mock_oc.get_pods_by_node.side_effect = None
+        mock_oc.get_pods_by_node.return_value = [mock_pod]
+        assert executor.close_connection() is True
+        mock_oc.delete.assert_called_once_with(mock_pod, cmd_args=['--grace-period=0', '--force'])
         assert executor._pod_id is None
 
     @patch('in_cluster_checks.core.executor.oc')
@@ -365,7 +658,7 @@ class TestNodeExecutor:
         executor.is_local = True
         executor._pod_id = "test-pod"
 
-        executor.close_connection()
+        assert executor.close_connection() is True
 
         # Should not try to delete pod
         mock_oc.get_pods_by_node.assert_not_called()
@@ -477,5 +770,5 @@ class TestOrchestratorExecutor:
         """Test that close_connection() is a no-op for orchestrator."""
         executor = OrchestratorExecutor()
         # Should not raise exception
-        executor.close_connection()
+        assert executor.close_connection() is True
         assert executor.is_connected is True

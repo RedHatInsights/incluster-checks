@@ -26,6 +26,8 @@ from in_cluster_checks.core.exceptions import HostNotReachable
 from in_cluster_checks.utils.enums import ORCHESTRATOR_HOST_IP, ORCHESTRATOR_HOST_NAME, Objectives
 from in_cluster_checks.utils.safe_cmd_string import SafeCmdString
 
+POD_NOT_FOUND_ERROR = "Error from server (NotFound)"
+
 
 def _add_bash_timeout(cmd: str, timeout: int, timeout_kill_after_seconds: int = 60) -> str:
     """Wrap command with bash timeout command for guaranteed termination."""
@@ -131,8 +133,14 @@ class NodeExecutor:
         self.logger = logging.getLogger(__name__)
         self.is_local = False
         self.is_connected = False
-        self._pod_id = None
+        self._pod_id: str | None = None
+        # Old pods that reconnect() could not delete; close_connection() tries again
+        self._undeleted_pod_ids: list[str] = []
         self._connection_error_details = ""
+        self._connect_failed = False
+        # Set by close_connection(): from then on no debug pod is created, so a worker that is still
+        # running after the run's cleanup cannot leave a new pod behind
+        self._closed = False
         self._threadLock = threading.Lock()
 
     def connect(self):
@@ -144,15 +152,37 @@ class NodeExecutor:
         """
         if self.is_connected or self.is_local:
             return
+        self._raise_if_closed()
 
         self._generate_debug_pod()
 
-        if self._pod_id:
+        pod_id = self._pod_id
+        if pod_id:
             self.is_connected = True
-            self.logger.info(f"Debug pod created for node {self.node_name}: {self._pod_id}")
+        # close_connection() does not take _threadLock, so it may have run while the pod was created:
+        # it either missed the new pod or already deleted it. Set is_connected before this check, so a
+        # close_connection() that runs after it always leaves the executor disconnected.
+        if self._closed:
+            self.is_connected = False
+            if not self._delete_pod():
+                # _delete_pod() kept the pod name: try again at exit
+                atexit.register(self.close_connection)
+            self.logger.info(
+                f"Debug pod for node {self.node_name} not kept: the cleanup ran while it was being created"
+            )
+            self._raise_if_closed()
+
+        if pod_id:
+            if self._connect_failed:
+                # The connect summary counted this node as failed; say that it is checked after all
+                self.logger.info(f"Connected to {self.node_name} on retry: debug pod {pod_id}")
+                self._connect_failed = False
+            else:
+                self.logger.info(f"Debug pod created for node {self.node_name}: {pod_id}")
             # Register cleanup handler
             atexit.register(self.close_connection)
         else:
+            self._connect_failed = True
             self.logger.error(f"Failed to create debug pod for {self.node_name}: {self._connection_error_details}")
             raise HostNotReachable(
                 self.node_name, "Cannot create oc debug pod to the node", details=self._connection_error_details
@@ -288,7 +318,7 @@ class NodeExecutor:
         except Exception as e:
             # Check if it's a pod-not-found error - try to reconnect
             error_str = str(e)
-            if "Error from server (NotFound)" in error_str or "unable to upgrade connection" in error_str:
+            if POD_NOT_FOUND_ERROR in error_str or "unable to upgrade connection" in error_str:
                 self.logger.warning(f"Pod disappeared, attempting reconnect: {e}")
                 self.reconnect()
 
@@ -307,33 +337,88 @@ class NodeExecutor:
                 raise
 
     def reconnect(self):
-        """Reconnect to node by recreating debug pod."""
-        self.close_connection()
+        """Reconnect to node by recreating debug pod (not after close_connection())."""
+        self._raise_if_closed()
+        old_pod_id = self._pod_id
+        if not self._delete_pod() and old_pod_id:
+            self._undeleted_pod_ids.append(old_pod_id)
         self.is_connected = False
         self._pod_id = None
         self.connect()
 
-    def close_connection(self):
-        """Delete the debug pod."""
-        if not self.is_local and self._pod_id:
-            try:
-                with oc.timeout(60):
-                    with oc.project(self.namespace):
-                        pods = [pod for pod in oc.get_pods_by_node(self.node_name) if pod.name() == self._pod_id]
-                        if pods:
-                            # Force delete debug pods (they may be stuck/orphaned)
-                            # Using grace_period=0 immediately removes from API server
-                            oc.delete(pods[0], cmd_args=["--grace-period=0", "--force"])
+    def close_connection(self) -> bool:
+        """Delete the debug pod and the old pods reconnect() could not delete, and create no new pod after
+        it (connect() and reconnect() raise).
 
-                if pods:
-                    self.logger.info(f"Deleted debug pod {self._pod_id} for node {self.node_name}")
-                else:
-                    self.logger.info(f"Debug pod {self._pod_id} for node {self.node_name} was already deleted")
-            except Exception as e:
-                self.logger.warning(f"Failed to delete debug pod {self._pod_id}: {e}")
-            finally:
-                self.is_connected = False
-                self._pod_id = None
+        The old pod names are taken with pop() and the failed ones put back with extend() (each atomic), not
+        replaced by a filtered copy: overlapping calls (e.g. the atexit handler and a worker still in the
+        cleanup after Ctrl+C) never delete the same old pod twice, and a name reconnect() appends meanwhile
+        is not lost.
+
+        Returns:
+            False if a pod could not be deleted (the error is logged), True otherwise.
+        """
+        self._closed = True
+        deleted = self._delete_pod()
+        still_undeleted = []
+        while True:
+            try:
+                # Not "while self._undeleted_pod_ids": another call may empty the list between check and pop
+                pod_id = self._undeleted_pod_ids.pop()
+            except IndexError:
+                break
+            if not self._delete_pod_by_name(pod_id):
+                still_undeleted.append(pod_id)
+        self._undeleted_pod_ids.extend(still_undeleted)
+        return deleted and not still_undeleted
+
+    def _raise_if_closed(self):
+        if self._closed:
+            raise HostNotReachable(self.node_name, "Disconnected: the debug pod was already deleted by the cleanup")
+
+    def _delete_pod(self) -> bool:
+        """Delete the current debug pod, if there is one.
+
+        Returns:
+            False if the pod could not be deleted (the error is logged), True otherwise.
+        """
+        try:
+            if self.is_local or not self._pod_id:
+                return True
+            if not self._delete_pod_by_name(self._pod_id):
+                # Keep the pod name, so a later close_connection() can try again
+                return False
+            self._pod_id = None
+            return True
+        finally:
+            self.is_connected = False
+
+    def _delete_pod_by_name(self, pod_id: str) -> bool:
+        """Delete a debug pod of this node.
+
+        Returns:
+            False if the pod could not be deleted (the error is logged), True otherwise.
+        """
+        pods = []
+        try:
+            with oc.timeout(60):
+                with oc.project(self.namespace):
+                    pods = [pod for pod in oc.get_pods_by_node(self.node_name) if pod.name() == pod_id]
+                    if pods:
+                        # Force delete debug pods (they may be stuck/orphaned)
+                        # Using grace_period=0 immediately removes from API server
+                        oc.delete(pods[0], cmd_args=["--grace-period=0", "--force"])
+        except Exception as e:
+            if not (pods and POD_NOT_FOUND_ERROR in str(e)):
+                self.logger.warning(f"Failed to delete debug pod {pod_id}: {e}")
+                return False
+            # Listed, then deleted by another cleanup (e.g. the atexit handler) before this delete ran
+            pods = []
+        if pods:
+            self.logger.info(f"Deleted debug pod {pod_id} for node {self.node_name}")
+        else:
+            self.logger.info(f"Debug pod {pod_id} for node {self.node_name} was already deleted")
+        return True
 
     def get_host_name(self) -> str:
         """Get node name."""
@@ -392,6 +477,6 @@ class OrchestratorExecutor:
             "Use run_oc_command() to run oc commands, or run_rsh_cmd() to execute in pods."
         )
 
-    def close_connection(self):
+    def close_connection(self) -> bool:
         """No-op - no connection to close."""
-        pass
+        return True

@@ -352,3 +352,50 @@ class TestOperatorCachedPool:
         pool = {}
         with pytest.raises(UnExpectedSystemOutput):
             self.operator.get_output_from_run_cmd(SafeCmdString("bad cmd"), hosts_cached_pool=pool)
+
+
+class TestOperatorResourceLimit:
+    """A command that failed because a process or thread could not be created marks the result, unchanged."""
+
+    OC_THREAD_ERROR = "runtime/cgo: pthread_create failed: Resource temporarily unavailable\nSIGABRT: abort"
+
+    @pytest.fixture(autouse=True)
+    def setup(self):
+        global_config.debug_rule_flag = False
+        self.mock_executor = Mock(ip="192.168.1.10", host_name="test-node", roles=[])
+        self.operator = DummyOperator(self.mock_executor)
+
+    def test_failed_command_marks_result_and_returns_it_unchanged(self):
+        self.mock_executor.execute_cmd.return_value = (2, "", self.OC_THREAD_ERROR)
+
+        assert self.operator.run_cmd(SafeCmdString("ping -c 1 host")) == (2, "", self.OC_THREAD_ERROR)
+        assert self.operator.resource_limit_error is True
+        assert self.operator.get_rule_log() == [
+            f"A process or thread could not be created for: ping -c 1 host\n{self.OC_THREAD_ERROR}"
+        ]
+
+    @pytest.mark.parametrize(
+        ("result", "reason"),
+        [
+            ((1, "", "ping: unknown host"), "other error"),
+            ((0, "ok", "pthread_create failed"), "command succeeded"),
+            ((2, "", None), "no stderr"),
+        ],
+    )
+    def test_does_not_mark_other_results(self, result, reason):
+        self.mock_executor.execute_cmd.return_value = result
+
+        self.operator.run_cmd(SafeCmdString("ping -c 1 host"))
+
+        assert self.operator.resource_limit_error is False, reason
+
+    def test_cached_failure_marks_the_operator_that_reuses_it(self):
+        """A failure cached by one operator is reused by another, which is then based on the same failed command."""
+        self.mock_executor.execute_cmd.return_value = (2, "", self.OC_THREAD_ERROR)
+        pool = {}
+        self.operator.run_cmd(SafeCmdString("lscpu"), hosts_cached_pool=pool)
+        other = DummyOperator(self.mock_executor)
+
+        assert other.run_cmd(SafeCmdString("lscpu"), hosts_cached_pool=pool) == (2, "", self.OC_THREAD_ERROR)
+        assert other.resource_limit_error is True
+        assert self.mock_executor.execute_cmd.call_count == 1

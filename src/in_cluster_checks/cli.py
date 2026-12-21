@@ -290,7 +290,12 @@ def main() -> None:
         result_path = runner.run(output_path=output_path)
 
         logger.info("=" * 60)
-        logger.info("Checks completed successfully")
+        if runner.partial_results_message:
+            logger.warning(
+                "Checks completed with partial results (a process or thread could not be created, see warning above)"
+            )
+        else:
+            logger.info("Checks completed successfully")
         logger.info(f"Results saved to: {result_path}")
         logger.info("=" * 60)
 

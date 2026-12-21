@@ -89,6 +89,7 @@ class TestCLI:
         """Test main with basic run."""
         mock_runner = Mock()
         mock_runner.run.return_value = "/tmp/results.json"
+        mock_runner.partial_results_message = ""
         mock_runner_class.return_value = mock_runner
         
         test_args = ['in-cluster-checks', '--output', '/tmp/test.json']
@@ -96,6 +97,37 @@ class TestCLI:
             with pytest.raises(SystemExit) as exc_info:
                 main()
             assert exc_info.value.code == 0
+
+    @pytest.mark.parametrize(
+        "partial_results_message, final_line",
+        [
+            ("", "Checks completed successfully"),
+            (
+                "Partial results: ...",
+                "Checks completed with partial results (a process or thread could not be created, see warning above)",
+            ),
+        ],
+    )
+    @patch('in_cluster_checks.cli.InClusterCheckRunner')
+    @patch('in_cluster_checks.cli.check_oc_available')
+    def test_main_final_line_reports_partial_results(
+        self, mock_check_oc, mock_runner_class, partial_results_message, final_line, caplog
+    ):
+        """Test that the final line says the results are partial instead of repeating the warning."""
+        mock_runner = Mock()
+        mock_runner.run.return_value = "/tmp/results.json"
+        mock_runner.partial_results_message = partial_results_message
+        mock_runner_class.return_value = mock_runner
+
+        test_args = ['in-cluster-checks', '--output', '/tmp/test.json']
+        with patch.object(sys, 'argv', test_args), caplog.at_level("INFO"):
+            with pytest.raises(SystemExit) as exc_info:
+                main()
+
+        assert exc_info.value.code == 0
+        messages = [record.getMessage() for record in caplog.records]
+        assert final_line in messages
+        assert "Partial results: ..." not in messages
 
     @patch('in_cluster_checks.cli.check_oc_available')
     def test_main_list_domains(self, mock_check_oc, capsys):
@@ -127,6 +159,7 @@ class TestCLI:
         """Test main with --debug-rule."""
         mock_runner = Mock()
         mock_runner.run.return_value = "/tmp/results.json"
+        mock_runner.partial_results_message = ""
         mock_runner_class.return_value = mock_runner
 
         test_args = ['in-cluster-checks', '--debug-rule', 'test_rule', '--output', '/tmp/test.json']

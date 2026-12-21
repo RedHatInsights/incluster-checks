@@ -7,6 +7,7 @@ from openshift_client import OpenShiftPythonException
 
 from in_cluster_checks import global_config
 from in_cluster_checks.utils.oc_api_utils import OcApiUtils
+from in_cluster_checks.utils.safe_cmd_string import SafeCmdString
 
 
 @pytest.fixture
@@ -122,3 +123,51 @@ class TestSelectResources:
 
         call_kwargs = mock_oc.selector.call_args
         assert call_kwargs.kwargs["field_selectors"] == {"!status.phase": "Succeeded"}
+
+
+class TestResourceLimit:
+    """A local oc that cannot create a process or thread marks the operator, and returns as before."""
+
+    OC_THREAD_ERROR = "runtime/cgo: pthread_create failed: Resource temporarily unavailable"
+
+    @staticmethod
+    def _invoke_result(mock_oc, rc, out, err):
+        mock_oc.timeout.return_value.__enter__ = Mock()
+        mock_oc.timeout.return_value.__exit__ = Mock(return_value=False)
+        mock_oc.project.return_value.__enter__ = Mock()
+        mock_oc.project.return_value.__exit__ = Mock(return_value=False)
+        mock_oc.invoke.return_value = Mock(
+            status=Mock(return_value=rc), out=Mock(return_value=out), err=Mock(return_value=err)
+        )
+
+    @patch("in_cluster_checks.utils.oc_api_utils.oc")
+    def test_run_oc_command_without_raise_marks_operator(self, mock_oc, oc_api, mock_operator):
+        self._invoke_result(mock_oc, 2, "", self.OC_THREAD_ERROR)
+
+        assert oc_api.run_oc_command("get", ["nodes"], raise_on_error=False) == (2, "", self.OC_THREAD_ERROR)
+        mock_operator._note_resource_limit.assert_called_once_with("oc get nodes", 2, self.OC_THREAD_ERROR)
+
+    @patch("in_cluster_checks.utils.oc_api_utils.oc")
+    def test_run_rsh_cmd_checks_the_result(self, mock_oc, oc_api, mock_operator):
+        self._invoke_result(mock_oc, 2, "", self.OC_THREAD_ERROR)
+
+        assert oc_api.run_rsh_cmd("ns", "pod", SafeCmdString("etcdctl version")) == (2, "", self.OC_THREAD_ERROR)
+        mock_operator._note_resource_limit.assert_called_once_with("etcdctl version", 2, self.OC_THREAD_ERROR)
+
+    @pytest.mark.parametrize(
+        ("error", "marked"),
+        [(RuntimeError("can't start new thread"), True), (RuntimeError("connection refused"), False)],
+    )
+    @patch("in_cluster_checks.utils.oc_api_utils.oc")
+    def test_run_rsh_cmd_exception_marks_operator_only_for_the_limit(
+        self, mock_oc, error, marked, oc_api, mock_operator
+    ):
+        self._invoke_result(mock_oc, 0, "", "")
+        mock_oc.invoke.side_effect = error
+
+        rc, _, err = oc_api.run_rsh_cmd("ns", "pod", SafeCmdString("etcdctl version"))
+
+        assert rc == 1
+        assert mock_operator._mark_resource_limit.called is marked
+        if marked:
+            mock_operator._mark_resource_limit.assert_called_once_with("etcdctl version", err)

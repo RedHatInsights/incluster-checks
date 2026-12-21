@@ -55,6 +55,34 @@ class TestStructedPrinter:
         file_mode = stat.S_IMODE(os.stat(output_file).st_mode)
         assert file_mode == 0o600
 
+    def test_resource_limit_error_is_kept_internally_but_not_in_json(self):
+        """The resource limit mark is for the run summary only: format_results() does not write it."""
+        printer = StructedPrinter()
+        printer.print_result(
+            unique_operation_name="rule_a",
+            title_description="Rule A",
+            host_ip="10.0.0.1",
+            host_name="node1",
+            bash_cmd_lines=[],
+            rule_log=[],
+            in_maintenance=False,
+            status="skip",
+            exception="BlockingIOError",
+            resource_limit_error=True,
+        )
+
+        internal = printer.get_msg()["node1 - 10.0.0.1"]["rule_a"]
+        assert internal["resource_limit_error"] is True
+
+        reports = StructedPrinter.format_results([{"domain_name": "hw", "details": printer.get_msg()}], {})
+        assert "resource_limit_error" not in reports[0]["details"][0]
+
+    def test_resource_limit_error_not_stored_by_default(self):
+        printer = StructedPrinter()
+        printer.print_result("rule_a", "Rule A", "10.0.0.1", "node1", [], [], False, "skip")
+
+        assert "resource_limit_error" not in printer.get_msg()["node1 - 10.0.0.1"]["rule_a"]
+
     def test_format_results_insights_format(self):
         """Test that format_results produces Insights-compatible format with grouped hosts."""
         # Sample flow result with single host

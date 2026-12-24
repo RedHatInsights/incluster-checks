@@ -137,4 +137,5 @@ The guide covers:
 - **K8sValidationDomain** (`domains/k8s_domain.py`): Kubernetes-specific checks
 - **EtcdValidationDomain** (`domains/etcd_domain.py`): etcd cluster health checks
 - **SecurityValidationDomain** (`domains/security_domain.py`): Security-related checks (certificate expiry)
+- **OlmOperatorsValidationDomain** (`domains/olm_operators_domain.py`): OLM-installed operator checks (CR failures caused by the CVE-2026-133354 fixes changing access to each operator's CRDs; see the `olm-operator-post-fix-rule` skill)
 - **HwFwDetailsDomain** (`domains/hw_fw_details_domain.py`): Hardware and firmware inventory collection

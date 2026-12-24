@@ -65,3 +65,4 @@ Thumbs.db
 # Project specific
 *.json
 !pyproject.toml
+!src/in_cluster_checks/rules/olm_operators/crd_access/crd_access_operators.json

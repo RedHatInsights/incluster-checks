@@ -1,0 +1,57 @@
+{
+  "ansible-automation-platform-operator": {
+    "display_name": "Ansible Automation Platform",
+    "cve": "CVE-2026-151681",
+    "fixed_version_ranges": {
+      "default": [
+        ["2.4.0-0", "2.4.0-0.1797516120"],
+        ["2.5.0-0", "2.5.0-0.1797555191"],
+        ["2.6.0-0", "2.6.0-0.1797526312"],
+        ["2.7.0-0", "2.7.0-0.1797550173"]
+      ],
+      "cluster-scoped": [
+        ["2.4.0-0", "2.4.0-0.1797522955"],
+        ["2.5.0-0", "2.5.0-0.1797553799"],
+        ["2.6.0-0", "2.6.0-0.1797526019"],
+        ["2.7.0-0", "2.7.0-0.1797549981"]
+      ]
+    },
+    "logic_date": "2026-12-24",
+    "kcs_sources": {"7151611": "2026-12-21"}
+  },
+  "amq-broker-rhel9": {
+    "display_name": "AMQ Broker",
+    "cve": "CVE-2026-154639",
+    "fixed_version_ranges": {"default": [["0.0.0", "7.14.2-opr-2"]]},
+    "logic_date": "2026-12-24",
+    "kcs_sources": {"7151660": "2026-12-22"}
+  },
+  "openshift-external-secrets-operator": {
+    "display_name": "External Secrets Operator",
+    "cve": "CVE-2026-130877",
+    "fixed_version_ranges": {
+      "default": [
+        ["1.0.0-0", "1.0.2"],
+        ["1.1.0-0", "1.1.2"],
+        ["1.2.0-0", "1.2.2"],
+        ["1.3.0-0", "1.3.1"]
+      ]
+    },
+    "logic_date": "2026-12-24",
+    "kcs_sources": {"7151671": "2026-12-22"}
+  },
+  "kiali-ossm": {
+    "display_name": "Kiali",
+    "cve": "CVE-2026-151693",
+    "fixed_version_ranges": {"default": [["0.0.0", "2.33.3"]]},
+    "logic_date": "2026-12-24",
+    "kcs_sources": {"7151601": "2026-12-21"}
+  },
+  "opentelemetry-product": {
+    "display_name": "Red Hat build of OpenTelemetry",
+    "cve": "CVE-2026-154656",
+    "fixed_version_ranges": {"default": [["0.0.0", "0.158.0-202612181007"]]},
+    "logic_date": "2026-12-24",
+    "kcs_sources": {"7151609": "2026-12-21"}
+  }
+}

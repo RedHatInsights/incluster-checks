@@ -9,7 +9,7 @@ In-Cluster Checks is a generic open-source framework for running health check ru
 **Key Features:**
 - Generic framework with base classes for custom health check rules
 - OpenShift integration via `oc debug` with persistent connections
-- Domain-based organization (hw, network, linux, storage, k8s, etcd, security, hw_fw_details)
+- Domain-based organization (hw, network, linux, storage, k8s, etcd, security, olm_operators, hw_fw_details)
 - Parallel execution across multiple nodes
 - Secret filtering for sensitive data
 - Extensible architecture for custom rules and domains

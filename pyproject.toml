@@ -50,6 +50,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 profiles = ["*.yaml"]
+"in_cluster_checks.rules.olm_operators.crd_access" = ["*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

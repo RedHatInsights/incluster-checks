@@ -53,7 +53,7 @@ def _drain_pod(name, phase, scc=None):
 
 
 def _sized_broker(name, size, **plan):
-    plan = {"clustered": True, "persistenceEnabled": True, **plan}
+    plan = {"persistenceEnabled": True, **plan}
     return with_conditions(
         custom_resource(
             "ActiveMQArtemis",
@@ -222,7 +222,7 @@ class TestAmqBrokerCrdAccessCheck(RuleTestBase):
             "orphaned PVCs above the broker size",
             oc_cmd_output_dict=_cmds(
                 _sized_broker("b", 1),
-                _sized_broker("c", 2, messageMigration=True),
+                _sized_broker("c", 2, clustered=True, messageMigration=True),
                 _sized_broker("migration-off", 1, messageMigration=False),
                 drain_pods=[],
             )

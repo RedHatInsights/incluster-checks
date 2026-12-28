@@ -11,7 +11,7 @@ from in_cluster_checks.core.rule_result import RuleResult
 from in_cluster_checks.rules.olm_operators.crd_access.olm_crd_access_base import OlmCrdAccessRule
 from in_cluster_checks.utils.parsing_utils import parse_json
 
-AMQ_DRAIN_PATH_FIELDS = (("clustered", False), ("persistenceEnabled", False), ("messageMigration", True))
+AMQ_DRAIN_PATH_FIELDS = (("clustered", True), ("persistenceEnabled", False), ("messageMigration", True))
 
 
 class AmqBrokerCrdAccessCheck(OlmCrdAccessRule):

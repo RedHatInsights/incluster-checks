@@ -1,19 +1,16 @@
 """Compare the ccx data file with the existing CRD access rules and say what to do for each operator.
 
 Usage (from the repo root): python3 -I .claude/skills/olm-operator-post-fix-rule/sync_report.py \
-    <master.json> <kcs-cache-dir> <rules-dir> <ids-out-file> [<extra_operators.json>]
+    <master.json> <kcs-cache-dir> <rules-dir> <ids-out-file>
 
 - Writes the troubleshooting KCS ids to <ids-out-file> (input for the KCS fetch).
-- Prints one line per operator package: NEW, KCS_CHANGED, KCS_UPDATED, NOT_FETCHED, UP_TO_DATE or NOT_IN_CCX.
+- Prints one line per operator package: NEW, KCS_CHANGED, KCS_UPDATED, NOT_FETCHED, UP_TO_DATE, MULTI_KCS or NOT_IN_CCX.
 
 Only ``troubleshooting_kcs`` counts. The legacy ``kcs`` field is ignored, as the ccx rule itself ignores it; an
 entry whose package has a ``kcs`` value but no ``troubleshooting_kcs`` in any entry is reported as LEGACY_KCS.
 ccx keys entries by CSV display name, so one package can have several entries (e.g. renamed operators); they are
-grouped by ``operator_package_name``.
-
-The optional extras file (``extra_operators.json``, same entry shape as ccx) lists operators that ccx does not have.
-Its entries are merged in; ccx wins. An extras package that ccx now lists is reported as EXTRA_NOW_IN_CCX (delete it
-from the extras file) and the ccx entry is used.
+grouped by ``operator_package_name``. A package with an entry that lists more than one troubleshooting KCS is
+reported as MULTI_KCS (no rule is created or changed for it, see SKILL.md).
 
 A rule's ``kcs_sources`` is read from ``<rules-dir>/crd_access_operators.json``.
 """
@@ -35,30 +32,18 @@ def kcs_ids(value):
 
 
 def ccx_packages(master):
-    """Return {package: {"troubleshooting": set(ids), "legacy": set(ids), "names": [display names]}}."""
+    """Return {package: {"troubleshooting": set(ids), "legacy": set(ids), "names": [display names], "multi_kcs": bool}}."""
     packages = {}
     for name, entry in master.items():
         package = packages.setdefault(
-            entry.get("operator_package_name", name), {"troubleshooting": set(), "legacy": set(), "names": []}
+            entry.get("operator_package_name", name), {"troubleshooting": set(), "legacy": set(), "names": [], "multi_kcs": False}
         )
         package["names"].append(name)
-        package["troubleshooting"] |= kcs_ids(entry.get("troubleshooting_kcs"))
+        entry_ids = kcs_ids(entry.get("troubleshooting_kcs"))
+        package["troubleshooting"] |= entry_ids
+        package["multi_kcs"] |= len(entry_ids) > 1
         package["legacy"] |= kcs_ids(entry.get("kcs"))
     return packages
-
-
-def merge_extras(master, extras):
-    """Return (merged entries, extras packages that ccx already lists). ccx wins; extras only fill in the gaps."""
-    ccx_names = {entry.get("operator_package_name", name) for name, entry in master.items()}
-    merged = dict(master)
-    now_in_ccx = []
-    for name, entry in extras.items():
-        package = entry.get("operator_package_name", name)
-        if package in ccx_names:
-            now_in_ccx.append(package)
-        else:
-            merged[name if name not in merged else f"{name} ({package})"] = entry
-    return merged, sorted(now_in_ccx)
 
 
 def rule_classes(rules_dir):
@@ -104,11 +89,14 @@ def cached_dates(cache_dir, ids):
 
 def classify(package, info, rule, dates):
     ids = info["troubleshooting"]
+    if info["multi_kcs"]:
+        detail = f"ccx lists several troubleshooting KCS ({' '.join(sorted(ids))}): do not create or change a rule"
+        return "MULTI_KCS", f"{rule[0] + ': ' if rule else ''}{detail}; report it in the final summary"
     if rule is None:
         missing = sorted(ids - dates.keys())
         if missing:
-            return "NOT_FETCHED", f"fetch {' '.join(missing)}, then read it and create the rule (or decide out of scope)"
-        return "NEW", f"KCS {' '.join(sorted(ids))}: read it and create the rule, or decide it is out of scope"
+            return "NOT_FETCHED", f"fetch {' '.join(missing)}, then read it and create the rule (or decide there is nothing to find)"
+        return "NEW", f"KCS {' '.join(sorted(ids))}: read it and create the rule, or decide there is nothing to find"
 
     class_name, kcs_sources = rule
     if set(kcs_sources) != ids:
@@ -126,11 +114,8 @@ def classify(package, info, rule, dates):
     return "UP_TO_DATE", class_name
 
 
-def main(master_path, cache_dir, rules_dir, ids_out, extras_path=None):
+def main(master_path, cache_dir, rules_dir, ids_out):
     master = json.loads(Path(master_path).read_text())
-    now_in_ccx = []
-    if extras_path:
-        master, now_in_ccx = merge_extras(master, json.loads(Path(extras_path).read_text()))
     packages = ccx_packages(master)
     rules = existing_rules(rules_dir)
     all_ids = sorted({i for info in packages.values() for i in info["troubleshooting"]})
@@ -154,12 +139,10 @@ def main(master_path, cache_dir, rules_dir, ids_out, extras_path=None):
             lines.append(
                 (
                     "NOT_IN_CCX",
-                    f"{class_name}: package or its troubleshooting KCS is gone from ccx and the extras file; investigate",
+                    f"{class_name}: package or its troubleshooting KCS is gone from ccx; investigate",
                     package,
                 )
             )
-    for package in now_in_ccx:
-        lines.append(("EXTRA_NOW_IN_CCX", "ccx lists it now (ccx entry used); delete it from the extras file", package))
 
     for status, detail, package in sorted(lines):
         print(f"{status:<12} {package:<40} {detail}")
@@ -167,6 +150,6 @@ def main(master_path, cache_dir, rules_dir, ids_out, extras_path=None):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) not in (5, 6):
+    if len(sys.argv) != 5:
         sys.exit(__doc__)
     main(*sys.argv[1:])

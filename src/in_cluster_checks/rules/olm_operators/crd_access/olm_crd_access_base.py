@@ -25,7 +25,6 @@ from in_cluster_checks.utils.version_utils import get_first_fixed_version, is_af
 
 KCS_URL_TEMPLATE = "https://access.redhat.com/kb/{kcs_id}"
 OPERATORS_DATA_FILE = Path(__file__).with_name("crd_access_operators.json")
-DEFAULT_RANGES_KEY = "default"
 
 
 @cache
@@ -52,9 +51,9 @@ class OlmCrdAccessRule(OrchestratorRule):
     operator Subscription) and the rule-specific attributes below. The operator metadata is loaded from the
     ``crd_access_operators.json`` entry of ``operator_package_name`` when the subclass is defined:
         operator_display_name (str): ``display_name``, human-readable operator name for messages.
-        not_applicable_ranges (dict): ``not_applicable_ranges``, channel key -> ``[stream_floor, first_fixed]``
-            pairs. Versions inside a range are not fixed yet, so the rule is not applicable to them.
-            ``default`` applies unless another key is a substring of the Subscription channel.
+        affected_versions (list): ``affected_versions``, ccx format: one ``"<stream floor>: <first fixed>"`` string
+            per release stream. Versions below the first fixed version of their stream are not fixed yet, so the
+            rule is not applicable to them.
         kcs_sources (dict): Troubleshooting KCS ID -> last-modified timestamp of the revision the logic is based on.
             The rule's links are built from it, so don't repeat the KCS URLs in ``links``.
 
@@ -69,7 +68,7 @@ class OlmCrdAccessRule(OrchestratorRule):
 
     operator_package_name: str = NotImplemented
     operator_display_name: str = NotImplemented
-    not_applicable_ranges: dict[str, list[tuple[str, str]]] = {}
+    affected_versions: list[str] = []
     kcs_sources: dict[str, str] = {}
 
     fix_summary: str = NotImplemented
@@ -89,10 +88,7 @@ class OlmCrdAccessRule(OrchestratorRule):
             raise KeyError(f"{cls.__name__}: no '{cls.operator_package_name}' entry in {OPERATORS_DATA_FILE.name}")
         data = operators[cls.operator_package_name]
         cls.operator_display_name = data["display_name"]
-        cls.not_applicable_ranges = {
-            channel_key: [(floor, fixed) for floor, fixed in ranges]
-            for channel_key, ranges in data["not_applicable_ranges"].items()
-        }
+        cls.affected_versions = data["affected_versions"]
         cls.kcs_sources = data["kcs_sources"]
 
     @classmethod
@@ -101,13 +97,14 @@ class OlmCrdAccessRule(OrchestratorRule):
         kcs_links = [KCS_URL_TEMPLATE.format(kcs_id=kcs_id) for kcs_id in cls.kcs_sources]
         return kcs_links + (cls.links or [])
 
-    def get_not_applicable_ranges(self, subscription: dict[str, Any]) -> list[tuple[str, str]]:
-        """Return the ranges of the first non-default channel key found in the Subscription channel, else default."""
-        channel = subscription.get("spec", {}).get("channel") or ""
-        for channel_key, ranges in self.not_applicable_ranges.items():
-            if channel_key != DEFAULT_RANGES_KEY and channel_key in channel:
-                return ranges
-        return self.not_applicable_ranges.get(DEFAULT_RANGES_KEY, [])
+    @classmethod
+    def get_version_ranges(cls) -> list[tuple[str, str]]:
+        """Return the ``affected_versions`` as ``(stream_floor, first_fixed_version)`` tuples."""
+        ranges = []
+        for affected_range in cls.affected_versions:
+            floor, _, fixed = affected_range.partition(":")
+            ranges.append((floor.strip(), fixed.strip()))
+        return ranges
 
     def is_prerequisite_fulfilled(self) -> PrerequisiteResult:
         """Applicable only when the operator is installed via OLM and at least one install runs a fixed version."""
@@ -139,7 +136,7 @@ class OlmCrdAccessRule(OrchestratorRule):
                 namespace = subscription.get("metadata", {}).get("namespace", "")
                 csv = self._get_csv(namespace, csv_name)
                 version = csv.get("spec", {}).get("version", "")
-                fixed_version = self._get_fixed_version(subscription, namespace, csv_name, version)
+                fixed_version = self._get_fixed_version(namespace, csv_name, version)
                 self._installs.append(OperatorInstall(namespace, subscription, csv, version, fixed_version))
         return self._installs
 
@@ -271,9 +268,9 @@ class OlmCrdAccessRule(OrchestratorRule):
         _, out, _ = self.oc_api.run_oc_command("get", args, timeout=45)
         return parse_json(out, f"oc get {' '.join(args)}", self.get_host_ip())
 
-    def _get_fixed_version(self, subscription: dict[str, Any], namespace: str, csv_name: str, version: str) -> str:
+    def _get_fixed_version(self, namespace: str, csv_name: str, version: str) -> str:
         try:
-            fixed_version = get_first_fixed_version(version, self.get_not_applicable_ranges(subscription))
+            fixed_version = get_first_fixed_version(version, self.get_version_ranges())
         except ValueError as e:
             raise UnExpectedSystemOutput(
                 ip=self.get_host_ip(),
@@ -282,5 +279,5 @@ class OlmCrdAccessRule(OrchestratorRule):
                 message=f"Cannot parse {self.operator_display_name} operator version: {e}",
             )
         if fixed_version is None:
-            raise NotImplementedError(f"{self.__class__.__name__} does not define not_applicable_ranges")
+            raise NotImplementedError(f"{self.__class__.__name__} does not define affected_versions")
         return fixed_version

@@ -104,17 +104,14 @@ class TestAapCrdAccessCheck(RuleTestBase):
         RuleScenarioParams("AAP operator not installed", oc_cmd_output_dict=no_operator_cmds()),
         RuleScenarioParams("affected build", oc_cmd_output_dict=_install("2.5.0-0.1797000000")),
         RuleScenarioParams(
-            "cluster-scoped fix build on the namespace-scoped channel is still affected",
+            "build below the fix of its stream is still affected",
             oc_cmd_output_dict=_install("2.5.0-0.1797553799"),
         ),
     ]
 
     scenario_prerequisite_fulfilled = [
         RuleScenarioParams("fixed namespace-scoped build", oc_cmd_output_dict=FIXED_INSTALL),
-        RuleScenarioParams(
-            "fixed cluster-scoped build",
-            oc_cmd_output_dict=_install("2.5.0-0.1797553799", channel="stable-2.5-cluster-scoped"),
-        ),
+        RuleScenarioParams("fixed 2.4 build", oc_cmd_output_dict=_install("2.4.0-0.1797522955")),
     ]
 
     scenario_passed = [

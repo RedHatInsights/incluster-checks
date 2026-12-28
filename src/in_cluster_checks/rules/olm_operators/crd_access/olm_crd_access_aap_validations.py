@@ -15,10 +15,14 @@ from in_cluster_checks.utils.parsing_utils import parse_json
 class AapCrdAccessCheck(OlmCrdAccessRule):
     """Check for AAP Backup/Restore CRs broken by the fixed operator ignoring spec.backup_pvc_namespace.
 
-    The fixed operator (per-channel builds, KCS 7151611 Step 0) resolves ``spec.backup_pvc`` in the CR's own
+    The fixed operator (KCS 7151611 Step 0) resolves ``spec.backup_pvc`` in the CR's own
     namespace and ignores ``spec.backup_pvc_namespace``. A Backup/Restore that used a PVC in another namespace
     now fails with "<backup_pvc> does not exist, please create this pvc first" (Symptom 1), and restores cannot
     reach backup data on the other namespace's PVC (Symptom 3).
+
+    The KCS lists different fixed builds for the cluster-scoped and namespace-scoped channels, but ccx carries one
+    fixed build per stream, so the rule uses the ccx versions for every channel (the OLM team may handle AAP channels
+    separately later).
 
     The rule fails when the status of an AutomationController, AutomationHub or EDA Backup/Restore CR (the kinds
     Symptom 1 lists) reports the missing PVC, or when the operator log (read from the Deployments of the installed

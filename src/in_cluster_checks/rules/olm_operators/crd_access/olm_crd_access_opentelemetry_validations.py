@@ -34,6 +34,7 @@ class OpenTelemetryCrdAccessCheck(OlmCrdAccessRule):
     unique_name = "opentelemetry_olm_cve_crd_access_check"
     title = "Check OpenTelemetry operator for skipped cross-namespace injection after the fix"
 
+    supported_profiles = {"verify-olm-upgrade-status"}
     operator_package_name = "opentelemetry-product"
 
     SIDECAR_ANNOTATION = "sidecar.opentelemetry.io/inject"

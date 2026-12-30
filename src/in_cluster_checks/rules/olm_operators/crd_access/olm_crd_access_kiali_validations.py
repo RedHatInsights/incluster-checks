@@ -37,6 +37,7 @@ class KialiCrdAccessCheck(OlmCrdAccessRule):
     unique_name = "kiali_olm_cve_crd_access_check"
     title = "Check Kiali operator for CR reconciliation failures after the fix"
 
+    supported_profiles = {"verify-olm-upgrade-status"}
     operator_package_name = "kiali-ossm"
 
     symptom_crds = ("kialis.kiali.io", "ossmconsoles.kiali.io")

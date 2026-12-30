@@ -8,6 +8,15 @@ problems caused by operator-specific CVE fixes.
 from typing import List
 
 from in_cluster_checks.core.domain import RuleDomain
+from in_cluster_checks.rules.olm_operators.crd_access.olm_crd_access_aap_validations import AapCrdAccessCheck
+from in_cluster_checks.rules.olm_operators.crd_access.olm_crd_access_amq_broker_validations import (
+    AmqBrokerCrdAccessCheck,
+)
+from in_cluster_checks.rules.olm_operators.crd_access.olm_crd_access_eso_validations import EsoCrdAccessCheck
+from in_cluster_checks.rules.olm_operators.crd_access.olm_crd_access_kiali_validations import KialiCrdAccessCheck
+from in_cluster_checks.rules.olm_operators.crd_access.olm_crd_access_opentelemetry_validations import (
+    OpenTelemetryCrdAccessCheck,
+)
 
 
 class OlmOperatorsValidationDomain(RuleDomain):
@@ -29,4 +38,10 @@ class OlmOperatorsValidationDomain(RuleDomain):
         Returns:
             List of Rule classes
         """
-        return []
+        return [
+            AapCrdAccessCheck,
+            AmqBrokerCrdAccessCheck,
+            EsoCrdAccessCheck,
+            KialiCrdAccessCheck,
+            OpenTelemetryCrdAccessCheck,
+        ]

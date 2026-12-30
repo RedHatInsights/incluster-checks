@@ -2,6 +2,8 @@ profiles:
   # --- Layer 1: Core ---
   general:
     description: "Global common rules"
+  verify-olm-upgrade-status:
+    description: "Verify OLM upgrade status"
 
   # --- Layer 2: Domains ---
   telco-base:

@@ -83,7 +83,7 @@ Logical groupings of related rules. Each domain:
 The main orchestrator that:
 - Auto-discovers all domain classes in the `domains` package
 - Executes rules in parallel across multiple nodes
-- Aggregates results and generates JSON output
+- Aggregates results and generates output (JSON)
 - Manages `oc debug` connections and cleanup
 
 **Location:** `src/in_cluster_checks/runner.py`
@@ -240,6 +240,8 @@ self.oc_api.run_rsh_cmd(namespace, pod, cmd2)
 - Absolute paths: `/var/log/messages`, `/etc/file.conf` (one dot max for extension)
 - Generic identifiers: `[a-zA-Z0-9][a-zA-Z0-9.- ]*` (alphanumeric start, then letters/digits/dots/dashes/spaces)
 - Etcd URLs: `https://etcd-N.etcd.openshift-etcd.svc:2379/path`
+- IPv6 addresses: hex groups with colons, optional `%zone` for link-local (e.g., `fd2e:6f44:5dd8:a::1`, `::1`, `fe80::1%eth0`)
+- IPv4-mapped IPv6: `::ffff:x.x.x.x` form (e.g., `::ffff:192.0.2.1`, seen in kernel/`ss -6` output)
 - PCI addresses: `01:00.0`, `0000:01:00.0`
 
 **Pre-commit linter enforces:**
@@ -298,7 +300,7 @@ This validates variables to prevent shell injection.
 ```python
 # Use existing oc_api methods when available
 pods = self.oc_api.get_pods(namespace="openshift-etcd")
-network = self.oc_api.select_resources("network.operator/cluster", single=True)
+network = self.oc_api.select_single_resource("network.operator/cluster")
 
 # Use run_oc_command for other oc commands
 rc, out, err = self.oc_api.run_oc_command("get", ["nodes", "-o", "json"])
@@ -511,6 +513,7 @@ in-cluster-checks --debug-rule your_rule_name
 
 # Run all checks with debug logging
 in-cluster-checks --log-level DEBUG --output ./test-results.json
+
 ```
 
 ### Writing Tests
@@ -594,6 +597,27 @@ We recommend developing and testing directly on a machine with OpenShift cluster
    ```
 
 If all tests pass and pre-commit runs successfully, your development environment is ready!
+
+### Accessing OpenShift Clusters from Local Machine
+
+**Prerequisite**: You must be able to run `oc` commands successfully against your target OpenShift cluster from your local machine before using `in-cluster-checks`.
+
+**Setup requirements**:
+
+1. **Install OpenShift CLI (`oc`)**: Refer to [OpenShift CLI documentation](https://docs.redhat.com/en/documentation/openshift_container_platform/4.17/html/cli_tools/openshift-cli-oc)
+
+2. **Configure cluster access**: Ensure `oc get nodes` works from your local machine
+   - For direct access: Configure your `KUBECONFIG` to point to the cluster
+   - For restricted networks: Set up SSH port forwarding or VPN access to reach the cluster API server
+
+Refer to [OpenShift CLI documentation](https://docs.redhat.com/en/documentation/openshift_container_platform/4.17/html/cli_tools/openshift-cli-oc) for detailed cluster access configuration.
+
+**Verify access**:
+
+```bash
+export KUBECONFIG=/path/to/your/kubeconfig
+oc get nodes  # Should list cluster nodes
+```
 
 ### Making Code Changes
 

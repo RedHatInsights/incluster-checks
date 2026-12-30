@@ -14,8 +14,10 @@ from typing import Dict, Optional
 from in_cluster_checks import global_config
 from in_cluster_checks.core.data_collector_runner import DataCollectorRunner
 from in_cluster_checks.core.domain import RuleDomain
+from in_cluster_checks.core.executor import NodeExecutor
 from in_cluster_checks.core.executor_factory import NodeExecutorFactory
 from in_cluster_checks.core.printer import StructedPrinter
+from in_cluster_checks.core.process_limits import REQUIRED_PID_LIMIT, RESOURCE_LIMIT_RESULT_KEY, limit_go_threads
 from in_cluster_checks.utils.enums import Status
 
 
@@ -55,14 +57,18 @@ class InClusterCheckRunner:
             max_workers: Maximum number of concurrent workers for parallel execution
             domain_package: Python package path for domain discovery
             light_run: Enable light-run mode (exclude resource-intensive rules, default: False)
+
+        Raises:
+            ValueError: If max_workers is less than 1.
         """
         if namespace_user_provided is None:
             namespace_user_provided = bool(namespace)
 
         self.logger = logging.getLogger(__name__)
         self.domain_package = domain_package
-        self.factory = None
-        self.node_executors = None
+        self.factory: NodeExecutorFactory | None = None
+        self.node_executors: Dict[str, NodeExecutor] | None = None
+        self.partial_results_message = ""
 
         # Set global config so other components can access it
         global_config.set_config(
@@ -165,17 +171,60 @@ class InClusterCheckRunner:
         self.logger.info(f"  Not Applicable: {not_applicable}")
         self.logger.info("=" * 60)
 
+    @staticmethod
+    def resource_limit_summary(results: list) -> str:
+        """Describe whether node results were skipped or incomplete because a process or thread could not be created.
+
+        Args:
+            results: List of domain results ({"domain_name": str, "details": {host_key: {rule_name: result}}})
+
+        Returns:
+            The warning message, or "" when no result was affected.
+        """
+        affected = any(
+            result.get(RESOURCE_LIMIT_RESULT_KEY)
+            for domain_result in results
+            for rules in domain_result["details"].values()
+            for result in rules.values()
+        )
+        if not affected:
+            return ""
+        # The error text cannot always tell whether in-cluster-checks itself (e.g. its local oc) or a command
+        # on a node failed: both can print the same error. Not every affected result can be detected either,
+        # so the message gives no counts.
+        return (
+            "Partial results: a process or thread could not be created, either by in-cluster-checks itself or "
+            "by a command on a node. Some results were skipped or are based on incomplete data. If it was "
+            f"in-cluster-checks itself, raise its process/thread limit to at least {REQUIRED_PID_LIMIT} "
+            "(see 'Process and thread limit' in the in-cluster-checks README)."
+        )
+
     def run(self, output_path: Path) -> str:
         """
         Run complete in-cluster check workflow.
 
+        While the run is in progress, GOMAXPROCS is set in os.environ (replacing a value set by the
+        caller), so the oc processes start fewer threads. The previous value is restored when the run ends.
+
         Args:
-            output_path: Full path where JSON output will be saved
+            output_path: Full path where output will be saved
 
         Returns:
-            Path to generated JSON file
+            Path to generated output file. When results were skipped or incomplete because of the
+            process/thread limit, ``partial_results_message`` describes them (it is also logged as a warning).
+
+        Raises:
+            Exception: The error from disconnect_all() or delete_namespace() when one of them raises
+                after a successful run (the output is already written and both steps still run).
+            ExceptionGroup: When both of them raise after a successful run.
         """
+        with limit_go_threads():
+            return self._run_checks(output_path)
+
+    def _run_checks(self, output_path: Path) -> str:
+        """Build executors, run all domains, write the output and clean up."""
         self.logger.info("Starting direct in-cluster rule checks")
+        self.partial_results_message = ""
 
         # 1. Build node executors
         self.factory = NodeExecutorFactory()
@@ -185,6 +234,7 @@ class InClusterCheckRunner:
         # 2. Ensure namespace exists (creates if needed, only for default namespace)
         self.factory.ensure_namespace()
 
+        run_failed = False
         try:
             # 3. Validate namespace permissions before attempting connections
             self.factory.validate_namespace_permissions()
@@ -206,28 +256,52 @@ class InClusterCheckRunner:
                 domain_result = domain.verify(self.node_executors)
                 results.append(domain_result)
 
-            # Clear data collector cache after all domains complete
-            DataCollectorRunner.clear_data_collector_cache()
-
             # 8. Aggregate and format results
             reports = StructedPrinter.format_results(results, rule_component_map)
 
-            # 9. Generate JSON output (skip in debug mode)
+            # 9. Generate output (skip in debug mode)
             if not global_config.debug_rule_flag:
                 StructedPrinter.print_to_json(reports, str(output_path))
                 self.logger.info(f"In-cluster check results saved to: {output_path}")
             else:
-                self.logger.info("Debug mode: JSON output disabled")
+                self.logger.info("Debug mode: output disabled")
 
             # 10. Log summary
             self.log_summary(reports)
+            self.partial_results_message = self.resource_limit_summary(results)
+            if self.partial_results_message:
+                self.logger.warning(self.partial_results_message)
 
             return str(output_path)
 
+        except BaseException:
+            run_failed = True
+            raise
+
         finally:
-            # 11. Cleanup: disconnect from all nodes, then delete namespace if we created it
+            # 11. Cleanup: disconnect from all nodes, then delete namespace if we created it.
+            # Every step runs even if an earlier one fails, so the namespace is deleted even if
+            # disconnect fails. Cleanup errors are raised only after a successful run, so they
+            # never replace the run's own error. A flag is used instead of sys.exc_info(), which
+            # would also see an exception the caller is handling around run().
+            # Clear the data collector cache on every exit, so a later run never reuses it.
+            DataCollectorRunner.clear_data_collector_cache()
+            cleanup_errors: list[Exception] = []
             if self.factory:
-                self.factory.disconnect_all()
-                self.factory.delete_namespace()
+                try:
+                    self.factory.disconnect_all()
+                except Exception as e:
+                    self.logger.warning(f"Failed to disconnect from all nodes: {e}")
+                    cleanup_errors.append(e)
+                try:
+                    self.factory.delete_namespace()
+                except Exception as e:
+                    self.logger.warning(f"Failed to delete namespace: {e}")
+                    cleanup_errors.append(e)
 
             self.logger.info("Direct in-cluster rule checks completed")
+            if cleanup_errors and not run_failed:
+                if len(cleanup_errors) == 1:
+                    raise cleanup_errors[0]
+                details = "; ".join(f"{type(e).__name__}: {e}" for e in cleanup_errors)
+                raise ExceptionGroup(f"Cleanup failed: {details}", cleanup_errors)

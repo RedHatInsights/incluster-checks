@@ -23,6 +23,8 @@ Rules are organized by topic into domains (hardware, network, linux, storage).
 **Prerequisites:**
 - Python >= 3.12
 - pip (Python package installer)
+- A process/thread limit of at least 2048 for the run.
+  See [Process and thread limit](#process-and-thread-limit).
 
 ### Connected Environment
 
@@ -107,9 +109,47 @@ in-cluster-checks --help
 
 
 **Notes:** 
-- To control execution performance, use `--max-workers` to set the maximum number of parallel workers (default: 50).
 - When using `--namespace`, ensure you have permissions to create debug pods in the specified namespace.
 
+### Process and thread limit
+
+A run needs a limit of at least **2048 processes/threads**. It peaks at roughly 450–550, so up to 3 runs fit
+in a limit of 2048 when started in the same container; separate containers each have their own limit. In a
+container, the limit is the container's `--pids-limit`; directly on a host, the user's `ulimit -u`; on
+OpenShift, the node's `podPidsLimit`.
+
+To check the limit:
+
+```bash
+# Inside the container (cgroup v2)
+cat /sys/fs/cgroup/pids.max
+
+# Directly on a host, or rootless Podman on cgroup v1
+ulimit -u
+
+# OpenShift (replace <node-name> with a node name)
+oc debug node/<node-name> -- chroot /host grep -i podPidsLimit /etc/kubernetes/kubelet.conf
+```
+
+If the limit is reached, the run continues with partial results and exits with the usual code:
+
+- The log has a `Partial results` warning after the results summary, and the run ends with
+  `Checks completed with partial results` instead of `Checks completed successfully`. From Pendrive, the
+  warning is in `pendrive.log`.
+- In the JSON, affected node results have `"status": "skip"`, and their `exception` contains
+  `[Errno 11] Resource temporarily unavailable`, `can't start new thread` or `pthread_create failed`. Other
+  affected results keep their status, but it may be based on incomplete data (e.g. a FAIL because a command
+  could not start); their `rule_log` has `A process or thread could not be created for: <command>` or the
+  data collector's error.
+
+If not even one thread can be started, the run fails with `RuntimeError: can't start new thread` and exits
+with code 1.
+
+If the limit is lower than 2048, set it to 2048, for example with `--pids-limit=2048` on `podman run`. With
+rootless Podman on cgroup v1 (RHEL 8), `--pids-limit` is ignored and the user's `ulimit -u` applies instead;
+if it is lower than 2048, it can only be raised by root in `/etc/security/limits.d`. Other environments, such
+as Docker, CI runners, systemd services or Kubernetes, have their own limits; make sure the run has at least
+2048 processes/threads available.
 
 
 

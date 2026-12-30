@@ -12,6 +12,7 @@ from typing import Any
 
 from in_cluster_checks import global_config
 from in_cluster_checks.core.exceptions import UnExpectedSystemOutput
+from in_cluster_checks.core.process_limits import is_resource_limit_error
 from in_cluster_checks.utils.enums import Objectives
 from in_cluster_checks.utils.file_utils import FileUtils
 from in_cluster_checks.utils.oc_api_utils import OcApiUtils
@@ -34,6 +35,11 @@ class Operator:
     # Class variable: Define where this operation should run
     # e.g., [Objectives.ALL_NODES], [Objectives.ICE_CONTAINER], etc.
     objective_hosts = []
+
+    unique_name: str | None = None
+
+    # Thread-safe debug output lock (prevents interleaved output in parallel execution)
+    _debug_lock = threading.RLock()
 
     def __init__(self, host_executor):
         """
@@ -67,7 +73,18 @@ class Operator:
         """Get node role labels (e.g., 'control-plane,worker')."""
         return self._host_executor.node_labels
 
-    def run_cmd(self, cmd: SafeCmdString, timeout: int = 120, add_bash_timeout: bool = False) -> tuple:
+    def _debug_log(self, message: str):
+        """Print debug message when --debug-rule is active."""
+        if global_config.debug_rule_flag:
+            print(f"\n[DEBUG] [{self.get_host_name()}] {message}", flush=True)
+
+    def run_cmd(
+        self,
+        cmd: SafeCmdString,
+        timeout: int = 120,
+        add_bash_timeout: bool = False,
+        hosts_cached_pool: dict | None = None,
+    ) -> tuple:
         """
         Run command on host/container and log it.
 
@@ -75,35 +92,72 @@ class Operator:
             cmd: SafeCmdString object with command to execute
             timeout: Timeout in seconds (default: 120)
             add_bash_timeout: If True, wraps command with bash timeout command for guaranteed termination
+            hosts_cached_pool: Optional dict for caching command outputs per host.
+                When provided, results are cached by (hostname, cmd) and reused on subsequent calls.
+                The caller owns the dict and is responsible for clearing it.
 
         Returns:
             Tuple of (return_code, stdout, stderr)
         """
+        if hosts_cached_pool is not None and not isinstance(hosts_cached_pool, dict):
+            raise TypeError(f"hosts_cached_pool must be a dict or None, got {type(hosts_cached_pool).__name__}")
+        if not isinstance(add_bash_timeout, bool):
+            raise TypeError(f"add_bash_timeout must be a bool, got {type(add_bash_timeout).__name__}")
+
+        if hosts_cached_pool is not None:
+            return self._run_cmd_use_cached(cmd, hosts_cached_pool, timeout, add_bash_timeout)
+
         self._add_cmd_to_log(cmd)
 
-        # In debug mode, print command BEFORE execution
-        if global_config.debug_rule_flag:
-            host_name = self.get_host_name()
-            print(f"\n[DEBUG] Executing on {host_name}: {cmd}", flush=True)
-
+        # Execute command (parallelized, no lock)
         return_code, out, err = self._host_executor.execute_cmd(cmd, timeout, add_bash_timeout=add_bash_timeout)
+        self._note_resource_limit(cmd, return_code, err)
 
-        # Handle debug validation mode vs normal mode differently
+        # In debug mode, print results with lock to prevent output interleaving
         if global_config.debug_rule_flag:
-            # Debug validation: print output after execution
-            print(f"[DEBUG] Return code: {return_code}", flush=True)
-            if out:
-                print(f"[DEBUG] STDOUT:\n{out}", flush=True)
-            if err:
-                print(f"[DEBUG] STDERR:\n{err}", flush=True)
-            print("=" * 60, flush=True)
-        # Note: In normal mode, we don't log failed commands since many failures are expected
-        # (e.g., prerequisite checks testing if commands exist). The JSON output contains
-        # exception details when validations fail.
+            with self._debug_lock:
+                self._debug_log(f"Executing: {cmd}")
+                self._debug_log(f"Return code: {return_code}")
+                if out:
+                    self._debug_log(f"STDOUT:\n{out}")
+                if err:
+                    self._debug_log(f"STDERR:\n{err}")
+                print("=" * 60, flush=True)
 
         return return_code, out, err
 
-    def get_output_from_run_cmd(self, cmd: SafeCmdString, timeout: int = 30, message: str = None) -> str:
+    def _run_cmd_use_cached(
+        self, cmd: SafeCmdString, cached_pool: dict, timeout: int = 120, add_bash_timeout: bool = False
+    ) -> tuple:
+        """
+        Run command with caching to avoid duplicate executions across collectors.
+
+        Args:
+            cmd: Command to execute
+            cached_pool: Dictionary for storing cached results, keyed by hostname -> cmd_string
+            timeout: Command timeout in seconds
+            add_bash_timeout: If True, wraps command with bash timeout
+
+        Returns:
+            Tuple of (return_code, stdout, stderr)
+        """
+        hostname = self.get_host_name()
+        cmd_str = str(cmd)
+
+        if cached_pool.get(hostname, {}).get(cmd_str):
+            return_code, out, err = cached_pool[hostname][cmd_str]
+            self._note_resource_limit(cmd, return_code, err)
+            return return_code, out, err
+
+        cached_pool[hostname] = cached_pool.get(hostname, {})
+        res = self.run_cmd(cmd, timeout, hosts_cached_pool=None, add_bash_timeout=add_bash_timeout)
+        cached_pool[hostname][cmd_str] = res
+
+        return res
+
+    def get_output_from_run_cmd(
+        self, cmd: SafeCmdString, timeout: int = 30, message: str | None = None, hosts_cached_pool: dict | None = None
+    ) -> str:
         """
         Run command, log it, and return stdout if successful.
 
@@ -111,6 +165,7 @@ class Operator:
             cmd: SafeCmdString object with command to execute
             timeout: Timeout in seconds (default: 30)
             message: Optional custom error message
+            hosts_cached_pool: Optional dict for caching command outputs per host.
 
         Returns:
             stdout from command (stripped)
@@ -118,7 +173,7 @@ class Operator:
         Raises:
             UnExpectedSystemOutput: If command fails (non-zero exit code)
         """
-        rc, out, err = self.run_cmd(cmd, timeout)
+        rc, out, err = self.run_cmd(cmd, timeout, hosts_cached_pool=hosts_cached_pool)
 
         if rc != 0:
             error_message = message if message else "Unexpected output (exit code: {})".format(rc)
@@ -209,10 +264,26 @@ class Operator:
         self._bash_cmd_lines = []
         self._rule_log = []
         self._details = ""
+        # A process or thread could not be created, so the result may be based on incomplete data
+        self.resource_limit_error = False
 
     def _add_cmd_to_log(self, cmd: str | SafeCmdString):
         """Add command to bash_cmd_lines for tracking."""
         self._bash_cmd_lines.append(str(cmd))
+
+    def _mark_resource_limit(self, cmd: str | SafeCmdString, error: str):
+        """Mark the result as affected by the process/thread limit, keeping its status, and log the error."""
+        self.resource_limit_error = True
+        self._rule_log.append(f"A process or thread could not be created for: {cmd}\n{error}")
+
+    def _note_resource_limit(self, cmd: str | SafeCmdString, return_code: int, err: str):
+        """Mark the result if a command failed because a process or thread could not be created.
+
+        The command's result is returned to the caller unchanged, so the rule keeps deciding its status;
+        e.g. our local oc exits with code 2 and "pthread_create failed" when it cannot start its threads.
+        """
+        if return_code != 0 and is_resource_limit_error(err or ""):
+            self._mark_resource_limit(cmd, err)
 
     def _collect_cmd_info(self, cmd: str, out: str, err: str, max_line: int = 50, max_chars_in_line: int = 1000):
         """
@@ -275,13 +346,9 @@ class Operator:
                 f"Add as class variable: unique_name = 'your_unique_name'"
             )
 
-    def get_unique_name(self) -> str:
+    def get_unique_name(self) -> str | None:
         """Get unique operation name (accessible as class or instance attribute)."""
         return self.unique_name
-
-    def get_severity(self) -> str:
-        """Get severity level (HC-style interface)."""
-        return self._severity if self._severity else "NA"
 
     def get_implication_tags(self) -> list:
         """Get implication tags (HC-style interface)."""
@@ -325,6 +392,8 @@ class DataCollector(Operator):
     Data collectors gather information from nodes/containers without
     validating anything. They can be used by validators for comparison
     or analysis.
+
+    A collector must not run other collectors: only rules call run_data_collector().
 
     Important: Data collectors do NOT support many-to-many relationships.
     Supported patterns:
@@ -465,7 +534,9 @@ class OrchestratorDataCollector(DataCollector):
             objective_hosts = [Objectives.ORCHESTRATOR]
 
             def collect_data(self):
-                network_obj = self.oc_api.select_resources("network.operator/cluster", single=True)
+                network_obj = self.oc_api.select_single_resource("network.operator/cluster")
+                if not network_obj:
+                    return None
                 return network_obj.model.spec.defaultNetwork.type
     """
 
@@ -490,7 +561,13 @@ class OrchestratorDataCollector(DataCollector):
         """Override to skip ORCHESTRATOR validation - this class is designed for it."""
         pass
 
-    def run_cmd(self, cmd: SafeCmdString, timeout: int = 120) -> tuple:
+    def run_cmd(
+        self,
+        cmd: SafeCmdString,
+        timeout: int = 120,
+        add_bash_timeout: bool = False,
+        hosts_cached_pool: dict | None = None,
+    ) -> tuple:
         """
         Not available for OrchestratorDataCollector - use oc_api methods instead.
 
@@ -500,6 +577,8 @@ class OrchestratorDataCollector(DataCollector):
         Args:
             cmd: Command (not used)
             timeout: Timeout (not used)
+            add_bash_timeout: Not used
+            hosts_cached_pool: Not used
 
         Raises:
             NotImplementedError: Always raised with guidance

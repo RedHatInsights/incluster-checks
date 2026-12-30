@@ -7,10 +7,12 @@ Outputs in Insights-compatible format similar to pg.json
 
 import json
 import logging
+import os
 from collections import OrderedDict
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 from in_cluster_checks import global_config
+from in_cluster_checks.core.process_limits import RESOURCE_LIMIT_RESULT_KEY
 from in_cluster_checks.utils.enums import Status
 from in_cluster_checks.utils.secret_filter import SecretFilter
 
@@ -76,6 +78,7 @@ class StructedPrinter:
         table_data: list = None,
         extra: dict = None,
         links: list = None,
+        resource_limit_error: bool = False,
     ):
         """
         Central print method (HC-style pattern).
@@ -101,6 +104,8 @@ class StructedPrinter:
             system_info: Structured data from RuleResult (e.g., Blueprint data)
             extra: Extra fields not shown in regular HTML view (e.g., html_tab, is_uniform)
             links: List of reference URLs for this rule (optional)
+            resource_limit_error: The rule was skipped because a process or thread could not be created
+                (kept in the internal result for the run summary, not written to the JSON)
         """
         # Filter sensitive data (HC pattern: matches StructedPrinter.encrypt_out)
         # Note: bash_cmd_lines and rule_log may contain secrets from system output
@@ -148,6 +153,8 @@ class StructedPrinter:
             result["extra"] = extra
         if links is not None:
             result["links"] = links
+        if resource_limit_error:
+            result[RESOURCE_LIMIT_RESULT_KEY] = True
 
         self.add_result(host_key, unique_operation_name, result)
 
@@ -301,19 +308,21 @@ class StructedPrinter:
             logger.info("")  # Empty line after host validations
 
     @staticmethod
-    def print_to_json(results: Dict[str, Any], output_file: str) -> None:
+    def print_to_json(results: List[Dict[str, Any]], output_file: str) -> None:
         """
-        Write rule results to JSON file.
+        Write rule results to JSON file with restricted permissions (owner-only).
 
         Args:
-            results: Dictionary with rule results in Insights format
+            results: List of report dicts from format_results()
             output_file: Path to output JSON file
         """
-        with open(output_file, "w") as f:
+        file_descriptor = os.open(output_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(file_descriptor, "w") as f:
+            os.fchmod(f.fileno(), 0o600)
             json.dump(results, f, indent=2, default=str)
 
     @staticmethod
-    def format_results(flow_results: list, rule_component_map: Dict[str, str]) -> Dict[str, Any]:
+    def format_results(flow_results: list, rule_component_map: Dict[str, str]) -> List[Dict[str, Any]]:
         """
         Format multiple flow results into Insights-compatible structure.
 
@@ -326,21 +335,17 @@ class StructedPrinter:
             rule_component_map: Map of {rule_name: full_component_path}
 
         Returns:
-            Formatted results dictionary:
+            List of report dicts, each containing:
             {
-                "in_cluster_rules": [
-                    {
-                        "rule_id": "domain|rule",
-                        "component": "...",
-                        "key": "rule",
-                        "status": "aggregated_status",  # Worst status across all hosts
-                        "description": "...",
-                        "domain": "...",
-                        "details": [  # Array of host results
-                            {"node_ip": "...", "node_name": "...", "status": "...", ...},
-                            {"node_ip": "...", "node_name": "...", "status": "...", ...}
-                        ]
-                    }
+                "rule_id": "domain|rule",
+                "component": "...",
+                "key": "rule",
+                "status": "aggregated_status",  # Worst status across all hosts
+                "description": "...",
+                "domain": "...",
+                "details": [  # Array of host results
+                    {"node_ip": "...", "node_name": "...", "status": "...", ...},
+                    {"node_ip": "...", "node_name": "...", "status": "...", ...}
                 ]
             }
         """

@@ -3,6 +3,8 @@ Tests for StructedPrinter (JSON formatter).
 """
 
 import json
+import os
+import stat
 import tempfile
 from collections import OrderedDict
 from pathlib import Path
@@ -13,11 +15,12 @@ from in_cluster_checks.core.printer import StructedPrinter
 from in_cluster_checks.utils.enums import Status
 
 
+
 class TestStructedPrinter:
     """Test StructedPrinter JSON formatting."""
 
     def test_print_to_json_creates_file(self, tmp_path):
-        """Test that print_to_json creates a JSON file."""
+        """Test that print_to_json creates a JSON file with restricted permissions."""
         output_file = tmp_path / "test_output.json"
 
         test_data = {
@@ -32,6 +35,53 @@ class TestStructedPrinter:
             loaded_data = json.load(f)
 
         assert loaded_data == test_data
+
+        file_mode = stat.S_IMODE(os.stat(output_file).st_mode)
+        assert file_mode == 0o600
+
+    def test_print_to_json_overwrites_existing_file(self, tmp_path):
+        """Test that print_to_json overwrites an existing file and sets restricted permissions."""
+        output_file = tmp_path / "test_output.json"
+        output_file.write_text('{"old": "data"}')
+        os.chmod(output_file, 0o644)
+
+        new_data = {"new": "data"}
+        StructedPrinter.print_to_json(new_data, str(output_file))
+
+        with open(output_file) as f:
+            loaded_data = json.load(f)
+        assert loaded_data == new_data
+
+        file_mode = stat.S_IMODE(os.stat(output_file).st_mode)
+        assert file_mode == 0o600
+
+    def test_resource_limit_error_is_kept_internally_but_not_in_json(self):
+        """The resource limit mark is for the run summary only: format_results() does not write it."""
+        printer = StructedPrinter()
+        printer.print_result(
+            unique_operation_name="rule_a",
+            title_description="Rule A",
+            host_ip="10.0.0.1",
+            host_name="node1",
+            bash_cmd_lines=[],
+            rule_log=[],
+            in_maintenance=False,
+            status="skip",
+            exception="BlockingIOError",
+            resource_limit_error=True,
+        )
+
+        internal = printer.get_msg()["node1 - 10.0.0.1"]["rule_a"]
+        assert internal["resource_limit_error"] is True
+
+        reports = StructedPrinter.format_results([{"domain_name": "hw", "details": printer.get_msg()}], {})
+        assert "resource_limit_error" not in reports[0]["details"][0]
+
+    def test_resource_limit_error_not_stored_by_default(self):
+        printer = StructedPrinter()
+        printer.print_result("rule_a", "Rule A", "10.0.0.1", "node1", [], [], False, "skip")
+
+        assert "resource_limit_error" not in printer.get_msg()["node1 - 10.0.0.1"]["rule_a"]
 
     def test_format_results_insights_format(self):
         """Test that format_results produces Insights-compatible format with grouped hosts."""
@@ -349,3 +399,4 @@ class TestStructedPrinter:
         # Aggregated status should be 'warning' (worst among passed/warning)
         assert result[0]['status'] == Status.WARNING.value
         assert len(result[0]['details']) == 3
+

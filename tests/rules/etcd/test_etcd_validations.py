@@ -1,5 +1,7 @@
 """Tests for etcd validations."""
 
+from unittest.mock import Mock
+
 import pytest
 
 from in_cluster_checks.rules.etcd.etcd_validations import (
@@ -24,6 +26,22 @@ from tests.pytest_tools.test_rule_base import (
 
 class TestEtcdBasicCheck(RuleTestBase):
     tested_type = EtcdBasicCheck
+
+    @staticmethod
+    def _create_worker_executor():
+        """Create mock executor with worker label (no control plane)."""
+        executor = Mock()
+        executor.node_name = "worker-0"
+        executor.node_labels = "worker"
+        return executor
+
+    @staticmethod
+    def _create_control_plane_executor():
+        """Create mock executor with control plane label."""
+        executor = Mock()
+        executor.node_name = "master-0"
+        executor.node_labels = "control-plane"
+        return executor
 
     scenario_passed = [
         RuleScenarioParams(
@@ -54,6 +72,13 @@ class TestEtcdBasicCheck(RuleTestBase):
         ),
     ]
 
+    scenario_prerequisite_not_fulfilled = [
+        RuleScenarioParams(
+            "HyperShift cluster - no control plane nodes",
+            tested_object_mock_dict={},
+        ),
+    ]
+
     @pytest.mark.parametrize("scenario_params", scenario_passed)
     def test_scenario_passed(self, scenario_params, tested_object):
         RuleTestBase.test_scenario_passed(self, scenario_params, tested_object)
@@ -61,6 +86,11 @@ class TestEtcdBasicCheck(RuleTestBase):
     @pytest.mark.parametrize("scenario_params", scenario_failed)
     def test_scenario_failed(self, scenario_params, tested_object):
         RuleTestBase.test_scenario_failed(self, scenario_params, tested_object)
+
+    @pytest.mark.parametrize("scenario_params", scenario_prerequisite_not_fulfilled)
+    def test_prerequisite_not_fulfilled(self, scenario_params, tested_object):
+        tested_object._node_executors = {"worker-0": self._create_worker_executor()}
+        RuleTestBase.test_prerequisite_not_fulfilled(self, scenario_params, tested_object)
 
 
 # EtcdAlarmCheck Tests
@@ -114,14 +144,28 @@ class TestEtcdMemberCountCheck(RuleTestBase):
     @staticmethod
     def _mock_nodes(count):
         """Create mock node objects for testing."""
-        from unittest.mock import Mock
-
         nodes = []
         for i in range(count):
             node = Mock()
             node.name.return_value = f"node-{i}"
             nodes.append(node)
         return nodes
+
+    @staticmethod
+    def _create_worker_executor():
+        """Create mock executor with worker label (no control plane)."""
+        executor = Mock()
+        executor.node_name = "worker-0"
+        executor.node_labels = "worker"
+        return executor
+
+    @staticmethod
+    def _create_control_plane_executor():
+        """Create mock executor with control plane label."""
+        executor = Mock()
+        executor.node_name = "master-0"
+        executor.node_labels = "control-plane"
+        return executor
 
     scenario_passed = [
         RuleScenarioParams(
@@ -161,6 +205,10 @@ class TestEtcdMemberCountCheck(RuleTestBase):
                 "oc_api.get_all_nodes": lambda: TestEtcdMemberCountCheck._mock_nodes(1),
             },
         ),
+        RuleScenarioParams(
+            "worker-only cluster - no control plane",
+            tested_object_mock_dict={},
+        ),
     ]
 
     @pytest.mark.parametrize("scenario_params", scenario_passed)
@@ -173,6 +221,10 @@ class TestEtcdMemberCountCheck(RuleTestBase):
 
     @pytest.mark.parametrize("scenario_params", scenario_prerequisite_not_fulfilled)
     def test_prerequisite_not_fulfilled(self, scenario_params, tested_object):
+        if "SNO" in scenario_params.scenario_title:
+            tested_object._node_executors = {"master-0": self._create_control_plane_executor()}
+        else:
+            tested_object._node_executors = {"worker-0": self._create_worker_executor()}
         RuleTestBase.test_prerequisite_not_fulfilled(self, scenario_params, tested_object)
 
 
@@ -238,23 +290,17 @@ class TestEtcdLeaderCheck(RuleTestBase):
 class TestEtcdEndpointHealthCheck(RuleTestBase):
     tested_type = EtcdEndpointHealthCheck
 
+    all_healthy_output = '[{"endpoint":"https://10.0.0.1:2379","health":true,"took":"3.965114ms"},{"endpoint":"https://10.0.0.2:2379","health":true,"took":"5.197474ms"}]'
+
+    one_unhealthy_output = '[{"endpoint":"https://10.0.0.1:2379","health":true,"took":"3.965114ms"},{"endpoint":"https://10.0.0.2:2379","health":false,"took":"10.5s"}]'
+
     scenario_passed = [
         RuleScenarioParams(
             "all endpoints healthy",
             rsh_cmd_output_dict={
-                ("openshift-etcd", "etcd-master-0", "etcdctl member list -w=json"): CmdOutput(
-                    '{"members": [{"name": "master-0", "clientURLs": ["https://10.0.0.1:2379"]}, {"name": "master-1", "clientURLs": ["https://10.0.0.2:2379"]}]}'
+                ("openshift-etcd", "etcd-master-0", "etcdctl endpoint health --cluster -w=json"): CmdOutput(
+                    all_healthy_output
                 ),
-                (
-                    "openshift-etcd",
-                    "etcd-master-0",
-                    "curl --max-time 10 -s --key $ETCDCTL_KEY --cert $ETCDCTL_CERT --cacert $ETCDCTL_CACERT -XGET https://10.0.0.1:2379/health",
-                ): CmdOutput('{"health": "true"}'),
-                (
-                    "openshift-etcd",
-                    "etcd-master-0",
-                    "curl --max-time 10 -s --key $ETCDCTL_KEY --cert $ETCDCTL_CERT --cacert $ETCDCTL_CACERT -XGET https://10.0.0.2:2379/health",
-                ): CmdOutput('{"health": "true"}'),
             },
             tested_object_mock_dict={
                 "oc_api.get_pod_name": lambda ns, labels: "etcd-master-0",
@@ -266,24 +312,14 @@ class TestEtcdEndpointHealthCheck(RuleTestBase):
         RuleScenarioParams(
             "unhealthy endpoint",
             rsh_cmd_output_dict={
-                ("openshift-etcd", "etcd-master-0", "etcdctl member list -w=json"): CmdOutput(
-                    '{"members": [{"name": "master-0", "clientURLs": ["https://10.0.0.1:2379"]}, {"name": "master-1", "clientURLs": ["https://10.0.0.2:2379"]}]}'
+                ("openshift-etcd", "etcd-master-0", "etcdctl endpoint health --cluster -w=json"): CmdOutput(
+                    one_unhealthy_output
                 ),
-                (
-                    "openshift-etcd",
-                    "etcd-master-0",
-                    "curl --max-time 10 -s --key $ETCDCTL_KEY --cert $ETCDCTL_CERT --cacert $ETCDCTL_CACERT -XGET https://10.0.0.1:2379/health",
-                ): CmdOutput('{"health": "true"}'),
-                (
-                    "openshift-etcd",
-                    "etcd-master-0",
-                    "curl --max-time 10 -s --key $ETCDCTL_KEY --cert $ETCDCTL_CERT --cacert $ETCDCTL_CACERT -XGET https://10.0.0.2:2379/health",
-                ): CmdOutput('{"health": "false"}'),
             },
             tested_object_mock_dict={
                 "oc_api.get_pod_name": lambda ns, labels: "etcd-master-0",
             },
-            failed_msg='The following etcd endpoints are not healthy: [\'https://10.0.0.2:2379\']\nhttps://10.0.0.1:2379: {"health": "true"}\nhttps://10.0.0.2:2379: {"health": "false"}',
+            failed_msg="The following etcd endpoints are not healthy: ['https://10.0.0.2:2379']\nhttps://10.0.0.1:2379: healthy=True, took=3.965114ms\nhttps://10.0.0.2:2379: healthy=False, took=10.5s",
         ),
     ]
 
@@ -376,12 +412,12 @@ class TestEtcdWalFsyncPerformanceCheck(RuleTestBase):
     tested_type = EtcdWalFsyncPerformanceCheck
 
     # Metrics with 0.5% slow (under 1% threshold)
-    good_metrics = """etcd_disk_wal_fsync_duration_seconds_bucket{le="0.008"} 9950.0
+    good_metrics = """etcd_disk_wal_fsync_duration_seconds_bucket{le="0.01"} 9950.0
 etcd_disk_wal_fsync_duration_seconds_bucket{le="+Inf"} 10000.0
 etcd_disk_wal_fsync_duration_seconds_count 10000.0"""
 
     # Metrics with 5% slow (over 1% threshold)
-    slow_metrics = """etcd_disk_wal_fsync_duration_seconds_bucket{le="0.008"} 9500.0
+    slow_metrics = """etcd_disk_wal_fsync_duration_seconds_bucket{le="0.01"} 9500.0
 etcd_disk_wal_fsync_duration_seconds_bucket{le="+Inf"} 10000.0
 etcd_disk_wal_fsync_duration_seconds_count 10000.0"""
 
@@ -420,7 +456,7 @@ etcd_disk_wal_fsync_duration_seconds_count 10000.0"""
             tested_object_mock_dict={
                 "oc_api.get_pod_name": lambda ns, labels: "etcd-master-0",
             },
-            failed_msg="Etcd WAL fsync performance is slow on 1 endpoint(s):\n  - https://10.0.0.1:2379: 5.00% of fsync operations exceed 8ms threshold",
+            failed_msg="Etcd WAL fsync performance is slow on 1 endpoint(s):\n  - https://10.0.0.1:2379: 5.00% of fsync operations exceed 10ms threshold",
         ),
     ]
 

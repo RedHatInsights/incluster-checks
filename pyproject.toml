@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "in-cluster-checks"
-version = "0.1.38"
+version = "0.1.71"
 description = "Generic framework for running health validation rules on OpenShift cluster nodes"
 readme = "README.md"
 license = "BSD-3-Clause"
@@ -50,6 +50,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 profiles = ["*.yaml"]
+"in_cluster_checks.rules.olm_operators.crd_access" = ["*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

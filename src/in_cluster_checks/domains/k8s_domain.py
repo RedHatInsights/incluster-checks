@@ -10,27 +10,27 @@ from typing import List
 from in_cluster_checks.core.domain import RuleDomain
 from in_cluster_checks.rules.k8s.k8s_validations import (
     AllDeploymentsAvailable,
-    AllPodsReadyAndRunning,
     AllStatefulsetsReady,
     CheckDeploymentsReplicaStatus,
+    InfraPodsReadyAndRunning,
     NodesAreReady,
     NodesCpuAndMemoryStatus,
     OpenshiftOperatorStatus,
     ValidateAllDaemonsetsScheduled,
     ValidateAllPoliciesCompliant,
     ValidateNamespaceStatus,
-    VerifyAcmOperatorHealth,
     VerifyClusterOperatorsAvailable,
-    VerifyFarContainerNonRoot,
     VerifyFARControllerReplicas,
-    VerifyFarOperatorHealth,
     VerifyInternalRegistry,
-    VerifyMdrOperatorHealth,
     VerifyNetworkDiagnosticsDisabled,
+    VerifyWebConsoleDisabled,
+)
+from in_cluster_checks.rules.k8s.subscription_operator_validations import (
+    VerifyAcmOperatorHealth,
+    VerifyFarContainerNonRoot,
     VerifyNfdOperatorHealth,
     VerifyNfdPodRestartCount,
-    VerifyNmoOperatorHealth,
-    VerifyWebConsoleDisabled,
+    VerifyWorkloadAvailabilityNamespaceHealth,
 )
 
 
@@ -53,7 +53,7 @@ class K8sValidationDomain(RuleDomain):
             List of Rule classes
         """
         return [
-            AllPodsReadyAndRunning,
+            InfraPodsReadyAndRunning,
             NodesAreReady,
             NodesCpuAndMemoryStatus,
             ValidateNamespaceStatus,
@@ -70,9 +70,7 @@ class K8sValidationDomain(RuleDomain):
             VerifyNfdOperatorHealth,
             VerifyNfdPodRestartCount,
             VerifyAcmOperatorHealth,
-            VerifyNmoOperatorHealth,
-            VerifyFarOperatorHealth,
+            VerifyWorkloadAvailabilityNamespaceHealth,
             VerifyFARControllerReplicas,
             VerifyFarContainerNonRoot,
-            VerifyMdrOperatorHealth,
         ]

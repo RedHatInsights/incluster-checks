@@ -2,25 +2,25 @@
 
 from in_cluster_checks.domains.k8s_domain import K8sValidationDomain
 from in_cluster_checks.rules.k8s.k8s_validations import (
-    AllPodsReadyAndRunning,
+    InfraPodsReadyAndRunning,
     NodesAreReady,
     NodesCpuAndMemoryStatus,
     OpenshiftOperatorStatus,
     ValidateAllDaemonsetsScheduled,
     ValidateAllPoliciesCompliant,
     ValidateNamespaceStatus,
-    VerifyAcmOperatorHealth,
     VerifyClusterOperatorsAvailable,
-    VerifyFarContainerNonRoot,
     VerifyFARControllerReplicas,
-    VerifyFarOperatorHealth,
     VerifyInternalRegistry,
-    VerifyMdrOperatorHealth,
     VerifyNetworkDiagnosticsDisabled,
+    VerifyWebConsoleDisabled,
+)
+from in_cluster_checks.rules.k8s.subscription_operator_validations import (
+    VerifyAcmOperatorHealth,
+    VerifyFarContainerNonRoot,
     VerifyNfdOperatorHealth,
     VerifyNfdPodRestartCount,
-    VerifyNmoOperatorHealth,
-    VerifyWebConsoleDisabled,
+    VerifyWorkloadAvailabilityNamespaceHealth,
 )
 
 
@@ -35,8 +35,8 @@ def test_k8s_domain_rules():
     domain = K8sValidationDomain()
     rules = domain.get_rule_classes()
 
-    assert len(rules) == 22
-    assert AllPodsReadyAndRunning in rules
+    assert len(rules) == 20
+    assert InfraPodsReadyAndRunning in rules
     assert NodesAreReady in rules
     assert NodesCpuAndMemoryStatus in rules
     assert ValidateNamespaceStatus in rules
@@ -52,6 +52,4 @@ def test_k8s_domain_rules():
     assert VerifyNfdOperatorHealth in rules
     assert VerifyNfdPodRestartCount in rules
     assert VerifyAcmOperatorHealth in rules
-    assert VerifyNmoOperatorHealth in rules
-    assert VerifyFarOperatorHealth in rules
-    assert VerifyMdrOperatorHealth in rules
+    assert VerifyWorkloadAvailabilityNamespaceHealth in rules

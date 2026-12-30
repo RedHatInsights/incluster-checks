@@ -23,7 +23,7 @@ The in-cluster check framework runs direct rule checks on live clusters using `o
 2. **Executor Creation**: Creates `NodeExecutor` instances for each node using `oc debug`
 3. **Domain Discovery**: `InClusterCheckRunner.discover_domains()` auto-discovers all `RuleDomain` subclasses
 4. **Domain Execution**: Each `RuleDomain` runs its rules via `ParallelRunner`
-5. **Result Aggregation**: `StructedPrinter` collects results and generates JSON output
+5. **Result Aggregation**: `StructedPrinter` collects results and generates output (JSON)
 6. **Cleanup**: Disconnect from all nodes
 
 ## Rule Types
@@ -50,7 +50,7 @@ All rules use the `Status` enum (`utils/enums.py`):
 - `DataCollector` (`core/operations.py`): Base class for data collection
 - `NodeExecutor` (`core/executor.py`): Runs commands on nodes via `oc debug`
 - `NodeExecutorFactory` (`core/executor_factory.py`): Node discovery and executor creation
-- `StructedPrinter` (`core/printer.py`): Result collection, formatting, and JSON output
+- `StructedPrinter` (`core/printer.py`): Result collection, formatting, and output (JSON)
 
 ## Development Guidelines
 
@@ -65,7 +65,7 @@ All rules use the `Status` enum (`utils/enums.py`):
 - Set `supported_profiles` as a class variable with a set of profile names (e.g., `supported_profiles = {"telco-base"}`)
 - Only omit `supported_profiles` (leaving default `{"general"}`) for truly generic rules that apply to ANY cluster type
 - Rules are automatically filtered based on the active profile — only rules matching the profile hierarchy are executed
-- Common profiles: `"general"` (default, all clusters), `"telco-base"` (telco-specific checks)
+- Check `src/profiles/profiles.yaml` for the full list of available profiles and their hierarchy
 - Example:
   ```python
   class VerifyNFDOperatorHealth(Rule):
@@ -101,8 +101,9 @@ All rules use the `Status` enum (`utils/enums.py`):
 **Creating Documentation Page Content:**
 - **Workflow**:
   1. Read an existing Confluence page as a template (e.g., [TLS certificate expiry](https://redhat.atlassian.net/wiki/spaces/PDRIVE/pages/418482936))
-  2. Create the new documentation page in Confluence under the appropriate domain
+  2. Create the new documentation page in Confluence under the appropriate domain using `mcp__plugin_atlassian_atlassian__createConfluencePage`
   3. Add the Confluence page URL to the rule's `links` field
+- **Page title**: Use the rule's `title` field exactly (e.g., "Verify infrastructure pods are ready and running"), not a `Domain-Rule-Name` format
 
 **Documentation Page Structure:**
 All documentation pages should follow this standard structure:
@@ -115,7 +116,7 @@ All documentation pages should follow this standard structure:
   - **Resources**: Links to official documentation, KCS articles, troubleshooting guides
 
 **Documentation Page Examples:**
-- See existing templates: [Security - TLS certificate expiry](https://redhat.atlassian.net/wiki/spaces/PDRIVE/pages/418482936), [Security - Node certificate expiry](https://redhat.atlassian.net/wiki/spaces/PDRIVE/pages/418418558)
+- See existing templates: [TLS certificate expiry](https://redhat.atlassian.net/wiki/spaces/PDRIVE/pages/418482936), [Node certificate expiry](https://redhat.atlassian.net/wiki/spaces/PDRIVE/pages/418418558)
 
 **Detailed Documentation Creation:**
 For comprehensive guidelines on creating Confluence documentation pages, see [@.claude/rules/confluence-guidelines.md](confluence-guidelines.md).
@@ -136,4 +137,5 @@ The guide covers:
 - **K8sValidationDomain** (`domains/k8s_domain.py`): Kubernetes-specific checks
 - **EtcdValidationDomain** (`domains/etcd_domain.py`): etcd cluster health checks
 - **SecurityValidationDomain** (`domains/security_domain.py`): Security-related checks (certificate expiry)
+- **OlmOperatorsValidationDomain** (`domains/olm_operators_domain.py`): OLM-installed operator checks (CR failures caused by the OLMv0 role aggregation fixes changing access to each operator's CRDs; see the `olm-operator-post-fix-rule` skill)
 - **HwFwDetailsDomain** (`domains/hw_fw_details_domain.py`): Hardware and firmware inventory collection

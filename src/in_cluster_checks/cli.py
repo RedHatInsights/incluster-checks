@@ -14,6 +14,8 @@ from pathlib import Path
 from in_cluster_checks.runner import InClusterCheckRunner
 from profiles.loader import ProfileLoader
 
+DEFAULT_OUTPUT = "./cluster-checks.json"
+
 
 def setup_logging(level: str) -> None:
     """
@@ -156,8 +158,15 @@ def main() -> None:
         "--output",
         "-o",
         type=str,
-        default="./cluster-checks.json",
-        help="Output file path for JSON results (default: ./cluster-checks.json)",
+        default=DEFAULT_OUTPUT,
+        help="Output file path for results (default: ./cluster-checks.json)",
+    )
+
+    parser.add_argument(
+        "--format",
+        type=str,
+        default=None,
+        help=argparse.SUPPRESS,
     )
 
     parser.add_argument(
@@ -213,10 +222,10 @@ def main() -> None:
     args = parser.parse_args()
     namespace_user_provided = args.namespace is not None
 
-    if args.namespace == "default":
+    if args.format is not None:
         print(
-            "Error: The 'default' namespace is not allowed for debug pods. "
-            "Omit --namespace for an auto-generated namespace, or specify a dedicated one.",
+            "ERROR: --format is deprecated and no longer supported. Output is always JSON. "
+            "Remove the --format flag from your command.",
             file=sys.stderr,
         )
         sys.exit(2)
@@ -281,7 +290,12 @@ def main() -> None:
         result_path = runner.run(output_path=output_path)
 
         logger.info("=" * 60)
-        logger.info("Checks completed successfully")
+        if runner.partial_results_message:
+            logger.warning(
+                "Checks completed with partial results (a process or thread could not be created, see warning above)"
+            )
+        else:
+            logger.info("Checks completed successfully")
         logger.info(f"Results saved to: {result_path}")
         logger.info("=" * 60)
 

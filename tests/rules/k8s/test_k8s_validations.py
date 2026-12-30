@@ -1,18 +1,18 @@
-"""
-Tests for K8s/OpenShift validations.
-
-Adapted from HealthChecks test patterns for AllPodsReadyAndRunning.
-"""
+"""Tests for K8s/OpenShift validations."""
 
 import json
+import logging
+from datetime import datetime, timezone, timedelta
 from unittest.mock import Mock
 
 import pytest
+from openshift_client import OpenShiftPythonException
 
+from in_cluster_checks.core.exceptions import UnExpectedSystemOutput
 from in_cluster_checks.rules.k8s.k8s_validations import (
     AllDeploymentsAvailable,
-    AllPodsReadyAndRunning,
     AllStatefulsetsReady,
+    InfraPodsReadyAndRunning,
     CheckDeploymentsReplicaStatus,
     NodesAreReady,
     NodesCpuAndMemoryStatus,
@@ -20,17 +20,10 @@ from in_cluster_checks.rules.k8s.k8s_validations import (
     ValidateAllDaemonsetsScheduled,
     ValidateAllPoliciesCompliant,
     ValidateNamespaceStatus,
-    VerifyAcmOperatorHealth,
     VerifyClusterOperatorsAvailable,
-    VerifyFarContainerNonRoot,
     VerifyFARControllerReplicas,
-    VerifyFarOperatorHealth,
     VerifyInternalRegistry,
-    VerifyMdrOperatorHealth,
     VerifyNetworkDiagnosticsDisabled,
-    VerifyNfdOperatorHealth,
-    VerifyNfdPodRestartCount,
-    VerifyNmoOperatorHealth,
     VerifyWebConsoleDisabled,
 )
 from in_cluster_checks.utils.enums import Status
@@ -38,74 +31,367 @@ from tests.pytest_tools.test_operator_base import CmdOutput
 from tests.pytest_tools.test_rule_base import RuleScenarioParams, RuleTestBase
 
 
-def create_mock_pod(namespace, name, phase, ready_containers, total_containers):
-    """Create a mock pod object."""
+def create_mock_infra_pod(
+    namespace, name, phase, ready_containers, total_containers, owner_kind=None, creation_timestamp=None,
+    finished_at=None,
+):
+    """Create a mock pod object with optional owner and timestamp fields."""
     mock_pod = Mock()
     container_statuses = [{"ready": i < ready_containers} for i in range(total_containers)]
-    mock_pod.as_dict.return_value = {
+    if finished_at and container_statuses:
+        container_statuses[0]["state"] = {"terminated": {"finishedAt": finished_at}}
+    pod_dict = {
         "metadata": {"namespace": namespace, "name": name},
         "status": {
             "phase": phase,
             "containerStatuses": container_statuses,
         },
     }
+    if owner_kind:
+        pod_dict["metadata"]["ownerReferences"] = [{"kind": owner_kind}]
+    if creation_timestamp:
+        pod_dict["metadata"]["creationTimestamp"] = creation_timestamp
+    mock_pod.as_dict.return_value = pod_dict
     return mock_pod
 
 
-class TestAllPodsReadyAndRunning:
-    """Test AllPodsReadyAndRunning rule."""
+class TestInfraPodsReadyAndRunning:
+    """Test InfraPodsReadyAndRunning rule."""
 
     @pytest.fixture
     def tested_object(self):
-        """Create instance of AllPodsReadyAndRunning for testing."""
-        return AllPodsReadyAndRunning(host_executor=Mock(), node_executors={})
+        """Create instance of InfraPodsReadyAndRunning for testing."""
+        return InfraPodsReadyAndRunning(host_executor=Mock(), node_executors={})
 
-    def test_all_pods_running_and_ready(self, tested_object):
-        """Test when all pods are running and ready."""
-        tested_object.oc_api.get_all_pods = Mock(
-            return_value=[
-                create_mock_pod("default", "pod1", "Running", 2, 2),
-                create_mock_pod("kube-system", "pod2", "Running", 1, 1),
-            ]
-        )
+    def test_all_infra_pods_running(self, tested_object):
+        """Test when all infrastructure pods are running and ready."""
+        def mock_get_pods(namespace, field_selector=None, timeout=30):
+            if namespace == "openshift-etcd":
+                return [create_mock_infra_pod("openshift-etcd", "etcd-master-0", "Running", 3, 3)]
+            if namespace == "openshift-kube-apiserver":
+                return [create_mock_infra_pod("openshift-kube-apiserver", "kube-apiserver-master-0", "Running", 2, 2)]
+            return []
 
+        tested_object.oc_api.get_pods = Mock(side_effect=mock_get_pods)
         result = tested_object.run_rule()
         assert result.status == Status.PASSED
 
-    def test_some_pods_not_running(self, tested_object):
-        """Test when some pods are not in Running state."""
-        tested_object.oc_api.get_all_pods = Mock(
-            return_value=[
-                create_mock_pod("default", "running-pod", "Running", 1, 1),
-                create_mock_pod("default", "pending-pod", "Pending", 0, 1),
-            ]
-        )
+    def test_infra_pod_not_running(self, tested_object):
+        """Test when an infrastructure pod is in Pending state."""
+        def mock_get_pods(namespace, field_selector=None, timeout=30):
+            if namespace == "openshift-etcd":
+                return [
+                    create_mock_infra_pod("openshift-etcd", "etcd-master-0", "Running", 3, 3),
+                    create_mock_infra_pod("openshift-etcd", "etcd-master-1", "Pending", 0, 3),
+                ]
+            return []
 
+        tested_object.oc_api.get_pods = Mock(side_effect=mock_get_pods)
         result = tested_object.run_rule()
         assert result.status == Status.FAILED
-        assert "pending-pod" in result.message
+        assert "etcd-master-1" in result.message
         assert "Pending" in result.message
 
-    def test_completed_pods_ignored(self, tested_object):
-        """Test that completed/succeeded pods are ignored."""
-        tested_object.oc_api.get_all_pods = Mock(
-            return_value=[
-                create_mock_pod("default", "running-pod", "Running", 1, 1),
-                create_mock_pod("default", "completed-job", "Succeeded", 0, 1),
-            ]
-        )
+    def test_infra_pod_partially_ready(self, tested_object):
+        """Test when a pod is Running but not all containers are ready."""
+        def mock_get_pods(namespace, field_selector=None, timeout=30):
+            if namespace == "openshift-monitoring":
+                return [
+                    create_mock_infra_pod("openshift-monitoring", "prometheus-0", "Running", 1, 3),
+                ]
+            return []
 
-        result = tested_object.run_rule()
-        # Should pass because completed jobs are ignored
-        assert result.status == Status.PASSED
-
-    def test_no_pods_found(self, tested_object):
-        """Test when no pods are found in the cluster."""
-        tested_object.oc_api.get_all_pods = Mock(return_value=[])
-
+        tested_object.oc_api.get_pods = Mock(side_effect=mock_get_pods)
         result = tested_object.run_rule()
         assert result.status == Status.FAILED
-        assert "Did not get any pods" in result.message
+        assert "prometheus-0" in result.message
+        assert "1/3" in result.message
+
+    def test_completed_pods_filtered_by_field_selector(self, tested_object):
+        """Test that field selector is used to filter Succeeded pods at the API level."""
+        def mock_get_pods(namespace, field_selector=None, timeout=30):
+            if namespace == "openshift-etcd":
+                return [create_mock_infra_pod("openshift-etcd", "etcd-master-0", "Running", 3, 3)]
+            return []
+
+        tested_object.oc_api.get_pods = Mock(side_effect=mock_get_pods)
+        tested_object.run_rule()
+
+        for call in tested_object.oc_api.get_pods.call_args_list:
+            assert call.kwargs.get("field_selector") == {"!status.phase": "Succeeded"}
+
+    def test_no_infra_pods_found(self, tested_object):
+        """Test when no pods are found in any infrastructure namespace."""
+        tested_object.oc_api.get_pods = Mock(return_value=[])
+        result = tested_object.run_rule()
+        assert result.status == Status.FAILED
+        assert "Did not get any pods from infrastructure namespaces" in result.message
+
+    def test_old_failed_job_pod_skipped(self, tested_object):
+        """Test that old (>24h) Failed Job pods are skipped."""
+        def mock_get_pods(namespace, field_selector=None, timeout=30):
+            if namespace == "openshift-image-registry":
+                return [
+                    create_mock_infra_pod("openshift-image-registry", "registry-pod", "Running", 1, 1),
+                    create_mock_infra_pod(
+                        "openshift-image-registry", "image-pruner-28000-abc",
+                        "Failed", 0, 1, owner_kind="Job",
+                        creation_timestamp="2020-01-01T00:00:00Z",
+                    ),
+                ]
+            return []
+
+        tested_object.oc_api.get_pods = Mock(side_effect=mock_get_pods)
+        result = tested_object.run_rule()
+        assert result.status == Status.PASSED
+
+    def test_recent_failed_job_pod_not_skipped(self, tested_object):
+        """Test that recent Failed Job pods are NOT skipped."""
+        from datetime import datetime, timezone
+
+        recent_time = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def mock_get_pods(namespace, field_selector=None, timeout=30):
+            if namespace == "openshift-image-registry":
+                return [
+                    create_mock_infra_pod("openshift-image-registry", "registry-pod", "Running", 1, 1),
+                    create_mock_infra_pod(
+                        "openshift-image-registry", "image-pruner-28001-xyz",
+                        "Failed", 0, 1, owner_kind="Job",
+                        creation_timestamp=recent_time,
+                    ),
+                ]
+            return []
+
+        tested_object.oc_api.get_pods = Mock(side_effect=mock_get_pods)
+        result = tested_object.run_rule()
+        assert result.status == Status.FAILED
+        assert "image-pruner-28001-xyz" in result.message
+
+    def test_old_failed_non_job_pod_warning(self, tested_object):
+        """Test that old Failed pods NOT owned by Job/CronJob produce a warning."""
+        def mock_get_pods(namespace, field_selector=None, timeout=30):
+            if namespace == "openshift-etcd":
+                return [
+                    create_mock_infra_pod("openshift-etcd", "etcd-master-0", "Running", 3, 3),
+                    create_mock_infra_pod(
+                        "openshift-etcd", "installer-1-master-0",
+                        "Failed", 0, 1, owner_kind="ConfigMap",
+                        creation_timestamp="2020-01-01T00:00:00Z",
+                    ),
+                ]
+            return []
+
+        tested_object.oc_api.get_pods = Mock(side_effect=mock_get_pods)
+        result = tested_object.run_rule()
+        assert result.status == Status.WARNING
+        assert "installer-1-master-0" in result.message
+
+    def test_mixed_failed_and_old_failed_pods(self, tested_object):
+        """Test that FAILED result includes both not-running and old failed pods."""
+        def mock_get_pods(namespace, field_selector=None, timeout=30):
+            if namespace == "openshift-etcd":
+                return [
+                    create_mock_infra_pod("openshift-etcd", "etcd-master-0", "Running", 3, 3),
+                    create_mock_infra_pod("openshift-etcd", "etcd-quorum-guard", "Pending", 0, 1),
+                ]
+            if namespace == "openshift-kube-apiserver":
+                return [
+                    create_mock_infra_pod(
+                        "openshift-kube-apiserver", "installer-1-master-0",
+                        "Failed", 0, 1, owner_kind="ConfigMap",
+                        creation_timestamp="2020-01-01T00:00:00Z",
+                    ),
+                ]
+            return []
+
+        tested_object.oc_api.get_pods = Mock(side_effect=mock_get_pods)
+        result = tested_object.run_rule()
+        assert result.status == Status.FAILED
+        assert "etcd-quorum-guard" in result.message
+        assert "installer-1-master-0" in result.message
+        assert "non-critical" in result.message
+
+    def test_old_failed_cronjob_pod_skipped(self, tested_object):
+        """Test that old (>24h) Failed CronJob pods are skipped."""
+        def mock_get_pods(namespace, field_selector=None, timeout=30):
+            if namespace == "openshift-image-registry":
+                return [
+                    create_mock_infra_pod("openshift-image-registry", "registry-pod", "Running", 1, 1),
+                    create_mock_infra_pod(
+                        "openshift-image-registry", "image-pruner-cronjob-abc",
+                        "Failed", 0, 1, owner_kind="CronJob",
+                        finished_at="2020-01-01T00:00:00Z",
+                    ),
+                ]
+            return []
+
+        tested_object.oc_api.get_pods = Mock(side_effect=mock_get_pods)
+        result = tested_object.run_rule()
+        assert result.status == Status.PASSED
+
+    def test_pod_with_zero_containers_not_running(self, tested_object):
+        """Test that a Running pod with 0/0 containers is treated as not running."""
+        def mock_get_pods(namespace, field_selector=None, timeout=30):
+            if namespace == "openshift-monitoring":
+                return [
+                    create_mock_infra_pod("openshift-monitoring", "empty-pod", "Running", 0, 0),
+                ]
+            return []
+
+        tested_object.oc_api.get_pods = Mock(side_effect=mock_get_pods)
+        result = tested_object.run_rule()
+        assert result.status == Status.FAILED
+        assert "empty-pod" in result.message
+        assert "0/0" in result.message
+
+    def test_only_queries_infra_namespaces(self, tested_object):
+        """Test that get_pods is only called for infrastructure namespaces."""
+        tested_object.oc_api.get_pods = Mock(return_value=[])
+        tested_object.run_rule()
+
+        called_namespaces = [call.kwargs.get("namespace") for call in tested_object.oc_api.get_pods.call_args_list]
+        assert set(called_namespaces) == {
+            "openshift-etcd",
+            "openshift-kube-apiserver",
+            "openshift-kube-apiserver-operator",
+            "openshift-kube-controller-manager",
+            "openshift-kube-controller-manager-operator",
+            "openshift-kube-scheduler",
+            "openshift-apiserver",
+            "openshift-ingress",
+            "openshift-ingress-operator",
+            "openshift-monitoring",
+            "openshift-authentication",
+            "openshift-controller-manager",
+            "openshift-cluster-version",
+            "openshift-machine-api",
+            "openshift-machine-config-operator",
+            "openshift-dns",
+            "openshift-sdn",
+            "openshift-ovn-kubernetes",
+            "openshift-multus",
+            "openshift-network-operator",
+            "openshift-network-diagnostics",
+            "openshift-image-registry",
+            "openshift-oauth-apiserver",
+            "openshift-operator-lifecycle-manager",
+            "openshift-marketplace",
+            "openshift-console",
+            "openshift-service-ca",
+            "openshift-cluster-storage-operator",
+            "openshift-kube-storage-version-migrator",
+        }
+        assert len(called_namespaces) == len(set(called_namespaces))
+
+    def test_pod_count_safety_limit(self, tested_object):
+        """Test that pod count per namespace is capped at MAX_PODS_PER_NAMESPACE."""
+        limit = InfraPodsReadyAndRunning.MAX_PODS_PER_NAMESPACE
+        excess_pods = [
+            create_mock_infra_pod("openshift-monitoring", f"pod-{i}", "Running", 1, 1)
+            for i in range(limit + 50)
+        ]
+
+        def mock_get_pods(namespace, field_selector=None, timeout=30):
+            if namespace == "openshift-monitoring":
+                return excess_pods
+            return []
+
+        tested_object.oc_api.get_pods = Mock(side_effect=mock_get_pods)
+        result = tested_object.run_rule()
+        assert result.status == Status.PASSED
+
+    def test_pod_count_safety_limit_logs_warning(self, tested_object, caplog):
+        """Test that exceeding MAX_PODS_PER_NAMESPACE logs a warning."""
+        limit = InfraPodsReadyAndRunning.MAX_PODS_PER_NAMESPACE
+        excess_pods = [
+            create_mock_infra_pod("openshift-monitoring", f"pod-{i}", "Running", 1, 1)
+            for i in range(limit + 50)
+        ]
+
+        def mock_get_pods(namespace, field_selector=None, timeout=30):
+            if namespace == "openshift-monitoring":
+                return excess_pods
+            return []
+
+        tested_object.oc_api.get_pods = Mock(side_effect=mock_get_pods)
+        with caplog.at_level(logging.WARNING, logger="in_cluster_checks.core.rule"):
+            tested_object.run_rule()
+        assert "openshift-monitoring" in caplog.text
+        assert str(limit + 50) in caplog.text
+
+    def test_pod_count_safety_limit_truncates_not_running(self, tested_object):
+        """Test that not-running pods beyond MAX_PODS_PER_NAMESPACE are not reported."""
+        limit = InfraPodsReadyAndRunning.MAX_PODS_PER_NAMESPACE
+        pods = [
+            create_mock_infra_pod("openshift-monitoring", f"pod-{i}", "Running", 1, 1)
+            for i in range(limit)
+        ]
+        pods.append(create_mock_infra_pod("openshift-monitoring", "bad-pod-beyond-limit", "Pending", 0, 1))
+
+        def mock_get_pods(namespace, field_selector=None, timeout=30):
+            if namespace == "openshift-monitoring":
+                return pods
+            return []
+
+        tested_object.oc_api.get_pods = Mock(side_effect=mock_get_pods)
+        result = tested_object.run_rule()
+        assert result.status == Status.PASSED
+        assert "bad-pod-beyond-limit" not in result.message
+
+    def test_nonexistent_namespace_skipped(self, tested_object):
+        """Test that a namespace that raises OpenShiftPythonException is skipped without crashing."""
+
+        def mock_get_pods(namespace, field_selector=None, timeout=30):
+            if namespace == "openshift-sdn":
+                raise OpenShiftPythonException("namespaces \"openshift-sdn\" not found")
+            if namespace == "openshift-etcd":
+                return [create_mock_infra_pod("openshift-etcd", "etcd-master-0", "Running", 3, 3)]
+            return []
+
+        tested_object.oc_api.get_pods = Mock(side_effect=mock_get_pods)
+        result = tested_object.run_rule()
+        assert result.status == Status.PASSED
+
+    def test_nonexistent_namespace_logs_warning(self, tested_object, caplog):
+        """Test that a skipped namespace logs a warning."""
+
+        def mock_get_pods(namespace, field_selector=None, timeout=30):
+            if namespace == "openshift-sdn":
+                raise OpenShiftPythonException("not found")
+            return []
+
+        tested_object.oc_api.get_pods = Mock(side_effect=mock_get_pods)
+        with caplog.at_level(logging.WARNING, logger="in_cluster_checks.core.rule"):
+            tested_object.run_rule()
+        assert "openshift-sdn" in caplog.text
+
+    def test_unexpected_exception_propagates(self, tested_object):
+        """Test that non-OpenShift exceptions (e.g. UnExpectedSystemOutput) propagate."""
+
+        def mock_get_pods(namespace, field_selector=None, timeout=30):
+            raise UnExpectedSystemOutput("10.0.0.1", "oc get pods", "connection refused")
+
+        tested_object.oc_api.get_pods = Mock(side_effect=mock_get_pods)
+        with pytest.raises(UnExpectedSystemOutput):
+            tested_object.run_rule()
+
+    def test_pod_with_missing_status_key(self, tested_object):
+        """Test that a pod with missing 'status' key is handled gracefully."""
+        mock_pod = Mock()
+        mock_pod.as_dict.return_value = {
+            "metadata": {"name": "broken-pod", "creationTimestamp": "2020-01-01T00:00:00Z"},
+        }
+
+        def mock_get_pods(namespace, field_selector=None, timeout=30):
+            if namespace == "openshift-etcd":
+                return [mock_pod]
+            return []
+
+        tested_object.oc_api.get_pods = Mock(side_effect=mock_get_pods)
+        result = tested_object.run_rule()
+        assert result.status == Status.FAILED
+        assert "broken-pod" in result.message
 
 
 def create_mock_node(name, ready_status, other_conditions=None):
@@ -257,11 +543,14 @@ class TestNodesCpuAndMemoryStatus:
         assert "No node metrics available" in result.message
 
 
-def create_mock_namespace(name, phase):
+def create_mock_namespace(name, phase, deletion_timestamp=None):
     """Create a mock namespace object."""
     mock_ns = Mock()
+    metadata = {"name": name}
+    if deletion_timestamp:
+        metadata["deletionTimestamp"] = deletion_timestamp
     mock_ns.as_dict.return_value = {
-        "metadata": {"name": name},
+        "metadata": metadata,
         "status": {"phase": phase},
     }
     return mock_ns
@@ -354,6 +643,97 @@ class TestValidateNamespaceStatus:
         result = tested_object.run_rule()
         assert result.status == Status.FAILED
         assert "No namespaces found" in result.message
+
+    def test_recently_terminating_namespace_skipped(self, tested_object):
+        """Test that a namespace terminating within threshold is skipped."""
+        recent_ts = (
+            datetime.now(timezone.utc) - timedelta(seconds=60)
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        tested_object.oc_api.get_all_namespaces = Mock(
+            return_value=[
+                create_mock_namespace("default", "Active"),
+                create_mock_namespace(
+                    "deleting-ns", "Terminating", deletion_timestamp=recent_ts
+                ),
+            ]
+        )
+
+        result = tested_object.run_rule()
+        assert result.status == Status.PASSED
+
+    def test_old_terminating_namespace_flagged(self, tested_object):
+        """Test that a namespace terminating beyond threshold is flagged."""
+        old_ts = (
+            datetime.now(timezone.utc) - timedelta(seconds=600)
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        tested_object.oc_api.get_all_namespaces = Mock(
+            return_value=[
+                create_mock_namespace("default", "Active"),
+                create_mock_namespace(
+                    "stuck-ns", "Terminating", deletion_timestamp=old_ts
+                ),
+            ]
+        )
+
+        result = tested_object.run_rule()
+        assert result.status == Status.WARNING
+        assert "stuck-ns" in result.message
+
+    def test_terminating_without_deletion_timestamp_flagged(self, tested_object):
+        """Test that a Terminating namespace without deletionTimestamp is flagged."""
+        tested_object.oc_api.get_all_namespaces = Mock(
+            return_value=[
+                create_mock_namespace("default", "Active"),
+                create_mock_namespace("mystery-ns", "Terminating"),
+            ]
+        )
+
+        result = tested_object.run_rule()
+        assert result.status == Status.WARNING
+        assert "mystery-ns" in result.message
+
+    def test_terminating_with_malformed_deletion_timestamp_flagged(self, tested_object):
+        """Test that a Terminating namespace with malformed deletionTimestamp is flagged."""
+        tested_object.oc_api.get_all_namespaces = Mock(
+            return_value=[
+                create_mock_namespace("default", "Active"),
+                create_mock_namespace(
+                    "bad-ts-ns", "Terminating", deletion_timestamp="not-a-date"
+                ),
+            ]
+        )
+
+        result = tested_object.run_rule()
+        assert result.status == Status.WARNING
+        assert "bad-ts-ns" in result.message
+
+    def test_mix_of_recent_and_old_terminating(self, tested_object):
+        """Test mix: recent terminating skipped, old terminating flagged."""
+        recent_ts = (
+            datetime.now(timezone.utc) - timedelta(seconds=30)
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        old_ts = (
+            datetime.now(timezone.utc) - timedelta(seconds=600)
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        tested_object.oc_api.get_all_namespaces = Mock(
+            return_value=[
+                create_mock_namespace("default", "Active"),
+                create_mock_namespace(
+                    "recent-ns", "Terminating", deletion_timestamp=recent_ts
+                ),
+                create_mock_namespace(
+                    "stuck-ns", "Terminating", deletion_timestamp=old_ts
+                ),
+            ]
+        )
+
+        result = tested_object.run_rule()
+        assert result.status == Status.WARNING
+        assert "stuck-ns" in result.message
+        assert "recent-ns" not in result.message
 
 
 class TestValidateAllDaemonsetsScheduled:
@@ -1492,6 +1872,16 @@ def _cluster_operators_response(*operators):
     return {"items": list(operators)}
 
 
+def _mock_operators(*operators):
+    """Build a list of mock oc.APIObject instances from operator dicts."""
+    mocks = []
+    for op in operators:
+        m = Mock()
+        m.as_dict.return_value = op
+        mocks.append(m)
+    return mocks
+
+
 class TestVerifyClusterOperatorsAvailable(RuleTestBase):
     """Test VerifyClusterOperatorsAvailable rule."""
 
@@ -1500,27 +1890,38 @@ class TestVerifyClusterOperatorsAvailable(RuleTestBase):
     scenario_passed = [
         RuleScenarioParams(
             "all cluster operators are available and not degraded",
-            oc_cmd_output_dict={
-                ("get", ("clusteroperators", "-o", "json")): CmdOutput(
-                    json.dumps(
-                        _cluster_operators_response(
-                            _make_cluster_operator("authentication"),
-                            _make_cluster_operator("console"),
-                            _make_cluster_operator("etcd"),
-                            _make_cluster_operator("kube-apiserver"),
-                        )
+            tested_object_mock_dict={
+                "oc_api.select_resources": Mock(
+                    return_value=_mock_operators(
+                        _make_cluster_operator("authentication"),
+                        _make_cluster_operator("console"),
+                        _make_cluster_operator("etcd"),
+                        _make_cluster_operator("kube-apiserver"),
                     )
                 ),
             },
         ),
         RuleScenarioParams(
             "single cluster operator is available",
-            oc_cmd_output_dict={
-                ("get", ("clusteroperators", "-o", "json")): CmdOutput(
-                    json.dumps(
-                        _cluster_operators_response(
-                            _make_cluster_operator("etcd"),
-                        )
+            tested_object_mock_dict={
+                "oc_api.select_resources": Mock(
+                    return_value=_mock_operators(_make_cluster_operator("etcd"))
+                ),
+            },
+        ),
+        RuleScenarioParams(
+            "insights operator unavailable (disabled) is skipped",
+            tested_object_mock_dict={
+                "oc_api.select_resources": Mock(
+                    return_value=_mock_operators(
+                        _make_cluster_operator("authentication"),
+                        _make_cluster_operator(
+                            "insights",
+                            available="False",
+                            available_reason="Disabled",
+                            available_message="Insights operator is disabled",
+                        ),
+                        _make_cluster_operator("etcd"),
                     )
                 ),
             },
@@ -1530,19 +1931,17 @@ class TestVerifyClusterOperatorsAvailable(RuleTestBase):
     scenario_failed = [
         RuleScenarioParams(
             "some cluster operators are not available",
-            oc_cmd_output_dict={
-                ("get", ("clusteroperators", "-o", "json")): CmdOutput(
-                    json.dumps(
-                        _cluster_operators_response(
-                            _make_cluster_operator("authentication"),
-                            _make_cluster_operator(
-                                "etcd",
-                                available="False",
-                                available_reason="EtcdMembersDown",
-                                available_message="1 member is not healthy",
-                            ),
-                            _make_cluster_operator("console"),
-                        )
+            tested_object_mock_dict={
+                "oc_api.select_resources": Mock(
+                    return_value=_mock_operators(
+                        _make_cluster_operator("authentication"),
+                        _make_cluster_operator(
+                            "etcd",
+                            available="False",
+                            available_reason="EtcdMembersDown",
+                            available_message="1 member is not healthy",
+                        ),
+                        _make_cluster_operator("console"),
                     )
                 ),
             },
@@ -1551,18 +1950,16 @@ class TestVerifyClusterOperatorsAvailable(RuleTestBase):
         ),
         RuleScenarioParams(
             "cluster operator is degraded",
-            oc_cmd_output_dict={
-                ("get", ("clusteroperators", "-o", "json")): CmdOutput(
-                    json.dumps(
-                        _cluster_operators_response(
-                            _make_cluster_operator("authentication"),
-                            _make_cluster_operator(
-                                "kube-apiserver",
-                                degraded="True",
-                                degraded_reason="NodeInstallerDegraded",
-                                degraded_message="nodes are not ready",
-                            ),
-                        )
+            tested_object_mock_dict={
+                "oc_api.select_resources": Mock(
+                    return_value=_mock_operators(
+                        _make_cluster_operator("authentication"),
+                        _make_cluster_operator(
+                            "kube-apiserver",
+                            degraded="True",
+                            degraded_reason="NodeInstallerDegraded",
+                            degraded_message="nodes are not ready",
+                        ),
                     )
                 ),
             },
@@ -1571,21 +1968,19 @@ class TestVerifyClusterOperatorsAvailable(RuleTestBase):
         ),
         RuleScenarioParams(
             "cluster operator both unavailable and degraded",
-            oc_cmd_output_dict={
-                ("get", ("clusteroperators", "-o", "json")): CmdOutput(
-                    json.dumps(
-                        _cluster_operators_response(
-                            _make_cluster_operator(
-                                "etcd",
-                                available="False",
-                                available_reason="EtcdMembersDown",
-                                available_message="members are unhealthy",
-                                degraded="True",
-                                degraded_reason="UnhealthyMembers",
-                                degraded_message="etcd cluster is degraded",
-                            ),
-                            _make_cluster_operator("authentication"),
-                        )
+            tested_object_mock_dict={
+                "oc_api.select_resources": Mock(
+                    return_value=_mock_operators(
+                        _make_cluster_operator(
+                            "etcd",
+                            available="False",
+                            available_reason="EtcdMembersDown",
+                            available_message="members are unhealthy",
+                            degraded="True",
+                            degraded_reason="UnhealthyMembers",
+                            degraded_message="etcd cluster is degraded",
+                        ),
+                        _make_cluster_operator("authentication"),
                     )
                 ),
             },
@@ -1596,20 +1991,12 @@ class TestVerifyClusterOperatorsAvailable(RuleTestBase):
         ),
         RuleScenarioParams(
             "operator has no Available condition",
-            oc_cmd_output_dict={
-                ("get", ("clusteroperators", "-o", "json")): CmdOutput(
-                    json.dumps(
+            tested_object_mock_dict={
+                "oc_api.select_resources": Mock(
+                    return_value=_mock_operators(
                         {
-                            "items": [
-                                {
-                                    "metadata": {"name": "broken-operator"},
-                                    "status": {
-                                        "conditions": [
-                                            {"type": "Progressing", "status": "False"},
-                                        ],
-                                    },
-                                }
-                            ]
+                            "metadata": {"name": "broken-operator"},
+                            "status": {"conditions": [{"type": "Progressing", "status": "False"}]},
                         }
                     )
                 ),
@@ -1618,9 +2005,34 @@ class TestVerifyClusterOperatorsAvailable(RuleTestBase):
             "  broken-operator - Reason: NoAvailableCondition, Message: No Available condition found",
         ),
         RuleScenarioParams(
+            "insights degraded alongside critical operator includes warning in failure",
+            tested_object_mock_dict={
+                "oc_api.select_resources": Mock(
+                    return_value=_mock_operators(
+                        _make_cluster_operator(
+                            "etcd",
+                            degraded="True",
+                            degraded_reason="UnhealthyMembers",
+                            degraded_message="etcd cluster is degraded",
+                        ),
+                        _make_cluster_operator(
+                            "insights",
+                            degraded="True",
+                            degraded_reason="UploadFailed",
+                            degraded_message="unable to reach console.redhat.com",
+                        ),
+                    )
+                ),
+            },
+            failed_msg="Following cluster operators are degraded:\n"
+            "  etcd - Reason: UnhealthyMembers, Message: etcd cluster is degraded\n\n"
+            "Following non-critical cluster operators are degraded:\n"
+            "  insights - Reason: UploadFailed, Message: unable to reach console.redhat.com",
+        ),
+        RuleScenarioParams(
             "no cluster operators found in cluster",
-            oc_cmd_output_dict={
-                ("get", ("clusteroperators", "-o", "json")): CmdOutput(json.dumps({"items": []})),
+            tested_object_mock_dict={
+                "oc_api.select_resources": Mock(return_value=[]),
             },
             failed_msg="No cluster operators found in cluster",
         ),
@@ -1629,18 +2041,16 @@ class TestVerifyClusterOperatorsAvailable(RuleTestBase):
     scenario_warning = [
         RuleScenarioParams(
             "cluster operator is progressing",
-            oc_cmd_output_dict={
-                ("get", ("clusteroperators", "-o", "json")): CmdOutput(
-                    json.dumps(
-                        _cluster_operators_response(
-                            _make_cluster_operator("authentication"),
-                            _make_cluster_operator(
-                                "kube-apiserver",
-                                progressing="True",
-                                progressing_reason="UpdatingKubeAPIServer",
-                                progressing_message="updating to 4.16.62",
-                            ),
-                        )
+            tested_object_mock_dict={
+                "oc_api.select_resources": Mock(
+                    return_value=_mock_operators(
+                        _make_cluster_operator("authentication"),
+                        _make_cluster_operator(
+                            "kube-apiserver",
+                            progressing="True",
+                            progressing_reason="UpdatingKubeAPIServer",
+                            progressing_message="updating to 4.16.62",
+                        ),
                     )
                 ),
             },
@@ -1649,18 +2059,16 @@ class TestVerifyClusterOperatorsAvailable(RuleTestBase):
         ),
         RuleScenarioParams(
             "cluster operator is not upgradeable",
-            oc_cmd_output_dict={
-                ("get", ("clusteroperators", "-o", "json")): CmdOutput(
-                    json.dumps(
-                        _cluster_operators_response(
-                            _make_cluster_operator("authentication"),
-                            _make_cluster_operator(
-                                "machine-config",
-                                upgradeable="False",
-                                upgradeable_reason="PoolNotUpToDate",
-                                upgradeable_message="worker pool is not up to date",
-                            ),
-                        )
+            tested_object_mock_dict={
+                "oc_api.select_resources": Mock(
+                    return_value=_mock_operators(
+                        _make_cluster_operator("authentication"),
+                        _make_cluster_operator(
+                            "machine-config",
+                            upgradeable="False",
+                            upgradeable_reason="PoolNotUpToDate",
+                            upgradeable_message="worker pool is not up to date",
+                        ),
                     )
                 ),
             },
@@ -1668,21 +2076,38 @@ class TestVerifyClusterOperatorsAvailable(RuleTestBase):
             "  machine-config - Reason: PoolNotUpToDate, Message: worker pool is not up to date",
         ),
         RuleScenarioParams(
+            "insights operator degraded produces warning not failure",
+            tested_object_mock_dict={
+                "oc_api.select_resources": Mock(
+                    return_value=_mock_operators(
+                        _make_cluster_operator("authentication"),
+                        _make_cluster_operator(
+                            "insights",
+                            degraded="True",
+                            degraded_reason="UploadFailed",
+                            degraded_message="unable to reach console.redhat.com",
+                        ),
+                        _make_cluster_operator("etcd"),
+                    )
+                ),
+            },
+            failed_msg="Following non-critical cluster operators are degraded:\n"
+            "  insights - Reason: UploadFailed, Message: unable to reach console.redhat.com",
+        ),
+        RuleScenarioParams(
             "cluster operator is both progressing and not upgradeable",
-            oc_cmd_output_dict={
-                ("get", ("clusteroperators", "-o", "json")): CmdOutput(
-                    json.dumps(
-                        _cluster_operators_response(
-                            _make_cluster_operator(
-                                "kube-apiserver",
-                                progressing="True",
-                                progressing_reason="Updating",
-                                progressing_message="rolling out",
-                                upgradeable="False",
-                                upgradeable_reason="Pending",
-                                upgradeable_message="waiting for rollout",
-                            ),
-                        )
+            tested_object_mock_dict={
+                "oc_api.select_resources": Mock(
+                    return_value=_mock_operators(
+                        _make_cluster_operator(
+                            "kube-apiserver",
+                            progressing="True",
+                            progressing_reason="Updating",
+                            progressing_message="rolling out",
+                            upgradeable="False",
+                            upgradeable_reason="Pending",
+                            upgradeable_message="waiting for rollout",
+                        ),
                     )
                 ),
             },
@@ -1897,1054 +2322,6 @@ class TestVerifyNetworkDiagnosticsDisabled(RuleTestBase):
         RuleTestBase.test_scenario_failed(self, scenario_params, tested_object)
 
 
-def create_mock_nfd_pod(name, phase, all_containers_ready=True):
-    """Create a mock NFD pod object."""
-    mock_pod = Mock()
-    container_statuses = [
-        {"ready": all_containers_ready},
-    ]
-    mock_pod.as_dict.return_value = {
-        "metadata": {"namespace": "openshift-nfd", "name": name},
-        "status": {
-            "phase": phase,
-            "containerStatuses": container_statuses,
-        },
-    }
-    return mock_pod
-
-
-def _nfd_subscriptions(include_nfd=True):
-    """Build a subscriptions response, optionally including the nfd subscription."""
-    items = []
-    if include_nfd:
-        items.append(
-            {
-                "metadata": {"name": "nfd-sub", "namespace": "openshift-nfd"},
-                "spec": {"name": "nfd", "source": "redhat-operators"},
-            }
-        )
-    items.append(
-        {
-            "metadata": {"name": "other-operator", "namespace": "openshift-operators"},
-            "spec": {"name": "other", "source": "redhat-operators"},
-        }
-    )
-    return {"items": items}
-
-
-class TestVerifyNfdOperatorHealth(RuleTestBase):
-    """Test VerifyNfdOperatorHealth rule."""
-
-    tested_type = VerifyNfdOperatorHealth
-
-    scenario_passed = [
-        RuleScenarioParams(
-            "NFD operator installed and all pods are healthy",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(
-                    return_value=[
-                        create_mock_nfd_pod("nfd-controller-manager-abc123", "Running", True),
-                        create_mock_nfd_pod("nfd-worker-xyz789", "Running", True),
-                    ]
-                ),
-            },
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_nfd_subscriptions(include_nfd=True))),
-            },
-        ),
-    ]
-
-    scenario_prerequisite_not_fulfilled = [
-        RuleScenarioParams(
-            "NFD operator subscription not found",
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_nfd_subscriptions(include_nfd=False))),
-            },
-        ),
-        RuleScenarioParams(
-            "no subscriptions exist in cluster",
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps({"items": []})),
-            },
-        ),
-    ]
-
-    scenario_failed = [
-        RuleScenarioParams(
-            "NFD operator installed but no pods found",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(return_value=[]),
-            },
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_nfd_subscriptions(include_nfd=True))),
-            },
-            failed_msg="No pods found in openshift-nfd namespace. NFD operator may not be fully deployed.",
-        ),
-        RuleScenarioParams(
-            "NFD operator installed but some pods are not running",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(
-                    return_value=[
-                        create_mock_nfd_pod("nfd-controller-manager-abc123", "Running", True),
-                        create_mock_nfd_pod("nfd-worker-xyz789", "Pending", True),
-                    ]
-                ),
-            },
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_nfd_subscriptions(include_nfd=True))),
-            },
-            failed_msg="NFD operator has unhealthy pods in openshift-nfd namespace:\n"
-            "  nfd-worker-xyz789 - Phase: Pending",
-        ),
-        RuleScenarioParams(
-            "NFD operator installed but containers not ready",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(
-                    return_value=[
-                        create_mock_nfd_pod("nfd-controller-manager-abc123", "Running", False),
-                    ]
-                ),
-            },
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_nfd_subscriptions(include_nfd=True))),
-            },
-            failed_msg="NFD operator has unhealthy pods in openshift-nfd namespace:\n"
-            "  nfd-controller-manager-abc123 - Running, Not all containers ready",
-        ),
-        RuleScenarioParams(
-            "NFD operator installed but pod status unknown",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(
-                    return_value=[
-                        create_mock_nfd_pod("nfd-controller-manager-abc123", "Succeeded", True),
-                    ]
-                ),
-            },
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_nfd_subscriptions(include_nfd=True))),
-            },
-            failed_msg="Failed to evaluate status for NFD pod(s):\n  nfd-controller-manager-abc123",
-        ),
-    ]
-
-    @pytest.mark.parametrize("scenario_params", scenario_prerequisite_not_fulfilled)
-    def test_prerequisite_not_fulfilled(self, scenario_params, tested_object):
-        """Test that prerequisite is not met when NFD operator is not installed."""
-        RuleTestBase.test_prerequisite_not_fulfilled(self, scenario_params, tested_object)
-
-    @pytest.mark.parametrize("scenario_params", scenario_passed)
-    def test_scenario_passed(self, scenario_params, tested_object):
-        """Test that rule passes when all NFD pods are healthy."""
-        RuleTestBase.test_scenario_passed(self, scenario_params, tested_object)
-
-    @pytest.mark.parametrize("scenario_params", scenario_failed)
-    def test_scenario_failed(self, scenario_params, tested_object):
-        """Test that rule fails when NFD pods are unhealthy or missing."""
-        RuleTestBase.test_scenario_failed(self, scenario_params, tested_object)
-
-
-def _create_mock_nfd_restart_pod(name, container_statuses, init_container_statuses=None):
-    """Create a mock NFD pod object for restart count tests."""
-    mock_pod = Mock()
-    mock_pod.name.return_value = name
-    status = {"containerStatuses": container_statuses}
-    if init_container_statuses:
-        status["initContainerStatuses"] = init_container_statuses
-    mock_pod.as_dict.return_value = {
-        "metadata": {"name": name, "namespace": "openshift-nfd"},
-        "status": status,
-    }
-    return mock_pod
-
-
-_NFD_RESTART_SUB_CMD = ("get", ("subscriptions.operators.coreos.com", "--all-namespaces", "-o", "json"))
-
-
-class TestVerifyNfdPodRestartCount(RuleTestBase):
-    """Test VerifyNfdPodRestartCount rule."""
-
-    tested_type = VerifyNfdPodRestartCount
-
-    scenario_prerequisite_fulfilled = [
-        RuleScenarioParams(
-            "NFD operator subscription found",
-            oc_cmd_output_dict={
-                _NFD_RESTART_SUB_CMD: CmdOutput(json.dumps(_nfd_subscriptions(include_nfd=True))),
-            },
-        ),
-    ]
-
-    scenario_prerequisite_not_fulfilled = [
-        RuleScenarioParams(
-            "NFD operator subscription not found",
-            oc_cmd_output_dict={
-                _NFD_RESTART_SUB_CMD: CmdOutput(json.dumps(_nfd_subscriptions(include_nfd=False))),
-            },
-        ),
-        RuleScenarioParams(
-            "no subscriptions exist in cluster",
-            oc_cmd_output_dict={
-                _NFD_RESTART_SUB_CMD: CmdOutput(json.dumps({"items": []})),
-            },
-        ),
-    ]
-
-    scenario_passed = [
-        RuleScenarioParams(
-            "NFD pods have zero restart count",
-            oc_cmd_output_dict={
-                _NFD_RESTART_SUB_CMD: CmdOutput(json.dumps(_nfd_subscriptions(include_nfd=True))),
-            },
-            tested_object_mock_dict={
-                "oc_api.get_pods": Mock(
-                    return_value=[
-                        _create_mock_nfd_restart_pod(
-                            "nfd-controller-manager-abc123",
-                            [{"name": "manager", "restartCount": 0, "ready": True}],
-                        ),
-                        _create_mock_nfd_restart_pod(
-                            "nfd-worker-xyz789",
-                            [{"name": "nfd-worker", "restartCount": 0, "ready": True}],
-                        ),
-                    ]
-                ),
-            },
-        ),
-        RuleScenarioParams(
-            "NFD pods with init containers all zero restarts",
-            oc_cmd_output_dict={
-                _NFD_RESTART_SUB_CMD: CmdOutput(json.dumps(_nfd_subscriptions(include_nfd=True))),
-            },
-            tested_object_mock_dict={
-                "oc_api.get_pods": Mock(
-                    return_value=[
-                        _create_mock_nfd_restart_pod(
-                            "nfd-controller-manager-abc123",
-                            [{"name": "manager", "restartCount": 0, "ready": True}],
-                            init_container_statuses=[{"name": "init-setup", "restartCount": 0, "ready": True}],
-                        ),
-                    ]
-                ),
-            },
-        ),
-    ]
-
-    scenario_failed = [
-        RuleScenarioParams(
-            "NFD pods not found in namespace",
-            oc_cmd_output_dict={
-                _NFD_RESTART_SUB_CMD: CmdOutput(json.dumps(_nfd_subscriptions(include_nfd=True))),
-            },
-            tested_object_mock_dict={
-                "oc_api.get_pods": Mock(return_value=[]),
-            },
-            failed_msg="No pods found in openshift-nfd namespace. NFD operator may not be fully deployed.",
-        ),
-        RuleScenarioParams(
-            "NFD pod has non-zero restart count",
-            oc_cmd_output_dict={
-                _NFD_RESTART_SUB_CMD: CmdOutput(json.dumps(_nfd_subscriptions(include_nfd=True))),
-            },
-            tested_object_mock_dict={
-                "oc_api.get_pods": Mock(
-                    return_value=[
-                        _create_mock_nfd_restart_pod(
-                            "nfd-controller-manager-abc123",
-                            [{"name": "manager", "restartCount": 0, "ready": True}],
-                        ),
-                        _create_mock_nfd_restart_pod(
-                            "nfd-worker-xyz789",
-                            [{"name": "nfd-worker", "restartCount": 3, "ready": True}],
-                        ),
-                    ]
-                ),
-            },
-            failed_msg="NFD pods in openshift-nfd namespace have non-zero restart counts:\n"
-            "  nfd-worker-xyz789/nfd-worker: restartCount=3",
-        ),
-        RuleScenarioParams(
-            "Multiple NFD pods with restarts across containers",
-            oc_cmd_output_dict={
-                _NFD_RESTART_SUB_CMD: CmdOutput(json.dumps(_nfd_subscriptions(include_nfd=True))),
-            },
-            tested_object_mock_dict={
-                "oc_api.get_pods": Mock(
-                    return_value=[
-                        _create_mock_nfd_restart_pod(
-                            "nfd-controller-manager-abc123",
-                            [{"name": "manager", "restartCount": 2, "ready": True}],
-                        ),
-                        _create_mock_nfd_restart_pod(
-                            "nfd-worker-xyz789",
-                            [{"name": "nfd-worker", "restartCount": 5, "ready": True}],
-                        ),
-                    ]
-                ),
-            },
-            failed_msg="NFD pods in openshift-nfd namespace have non-zero restart counts:\n"
-            "  nfd-controller-manager-abc123/manager: restartCount=2\n"
-            "  nfd-worker-xyz789/nfd-worker: restartCount=5",
-        ),
-        RuleScenarioParams(
-            "NFD init container has non-zero restart count",
-            oc_cmd_output_dict={
-                _NFD_RESTART_SUB_CMD: CmdOutput(json.dumps(_nfd_subscriptions(include_nfd=True))),
-            },
-            tested_object_mock_dict={
-                "oc_api.get_pods": Mock(
-                    return_value=[
-                        _create_mock_nfd_restart_pod(
-                            "nfd-controller-manager-abc123",
-                            [{"name": "manager", "restartCount": 0, "ready": True}],
-                            init_container_statuses=[{"name": "init-setup", "restartCount": 1, "ready": True}],
-                        ),
-                    ]
-                ),
-            },
-            failed_msg="NFD pods in openshift-nfd namespace have non-zero restart counts:\n"
-            "  nfd-controller-manager-abc123/init-setup: restartCount=1",
-        ),
-    ]
-
-    @pytest.mark.parametrize("scenario_params", scenario_prerequisite_fulfilled)
-    def test_prerequisite_fulfilled(self, scenario_params, tested_object):
-        """Test that prerequisite is met when NFD operator is installed."""
-        RuleTestBase.test_prerequisite_fulfilled(self, scenario_params, tested_object)
-
-    @pytest.mark.parametrize("scenario_params", scenario_prerequisite_not_fulfilled)
-    def test_prerequisite_not_fulfilled(self, scenario_params, tested_object):
-        """Test that prerequisite is not met when NFD operator is not installed."""
-        RuleTestBase.test_prerequisite_not_fulfilled(self, scenario_params, tested_object)
-
-    @pytest.mark.parametrize("scenario_params", scenario_passed)
-    def test_scenario_passed(self, scenario_params, tested_object):
-        """Test that rule passes when all NFD pods have zero restart count."""
-        RuleTestBase.test_scenario_passed(self, scenario_params, tested_object)
-
-    @pytest.mark.parametrize("scenario_params", scenario_failed)
-    def test_scenario_failed(self, scenario_params, tested_object):
-        """Test that rule fails when NFD pods have non-zero restart counts."""
-        RuleTestBase.test_scenario_failed(self, scenario_params, tested_object)
-
-
-def create_mock_acm_pod(name, phase, all_containers_ready=True):
-    """Create a mock ACM pod object."""
-    mock_pod = Mock()
-    container_statuses = [
-        {"ready": all_containers_ready},
-    ]
-    mock_pod.as_dict.return_value = {
-        "metadata": {"namespace": "open-cluster-management", "name": name},
-        "status": {
-            "phase": phase,
-            "containerStatuses": container_statuses,
-        },
-    }
-    return mock_pod
-
-
-def _acm_subscriptions(include_acm=True, installed_csv="advanced-cluster-management.v2.12.0"):
-    """Build a subscriptions response, optionally including the ACM subscription."""
-    items = []
-    if include_acm:
-        sub = {
-            "metadata": {"name": "acm-sub", "namespace": "open-cluster-management"},
-            "spec": {
-                "name": "advanced-cluster-management",
-                "source": "redhat-operators",
-            },
-        }
-        if installed_csv:
-            sub["status"] = {"installedCSV": installed_csv}
-        items.append(sub)
-    items.append(
-        {
-            "metadata": {"name": "other-operator", "namespace": "openshift-operators"},
-            "spec": {"name": "other", "source": "redhat-operators"},
-        }
-    )
-    return {"items": items}
-
-
-def _acm_csv_response(include_csv=True, phase="Succeeded"):
-    """Build a ClusterServiceVersion list response for ACM."""
-    items = []
-    if include_csv:
-        reason = "InstallSucceeded" if phase == "Succeeded" else "InstallFailed"
-        message = "install strategy completed with no errors" if phase == "Succeeded" else "install failed"
-        items.append(
-            {
-                "metadata": {
-                    "name": "advanced-cluster-management.v2.12.0",
-                    "namespace": "open-cluster-management",
-                },
-                "status": {
-                    "phase": phase,
-                    "reason": reason,
-                    "message": message,
-                },
-            }
-        )
-    return {"items": items}
-
-
-_ACM_SUB_CMD = (
-    "get",
-    ("subscriptions.operators.coreos.com", "--all-namespaces", "-o", "json"),
-)
-_ACM_CSV_CMD = ("get", ("csv", "-n", "open-cluster-management", "-o", "json"))
-
-
-class TestVerifyAcmOperatorHealth(RuleTestBase):
-    """Test VerifyAcmOperatorHealth rule."""
-
-    tested_type = VerifyAcmOperatorHealth
-
-    scenario_prerequisite_fulfilled = [
-        RuleScenarioParams(
-            "ACM operator subscription found",
-            oc_cmd_output_dict={
-                _ACM_SUB_CMD: CmdOutput(json.dumps(_acm_subscriptions(include_acm=True))),
-            },
-        ),
-    ]
-
-    scenario_passed = [
-        RuleScenarioParams(
-            "ACM operator installed, CSV succeeded via installedCSV, and all pods are healthy",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(
-                    return_value=[
-                        create_mock_acm_pod("multiclusterhub-operator-abc123", "Running", True),
-                        create_mock_acm_pod("cluster-manager-xyz789", "Running", True),
-                    ]
-                ),
-            },
-            oc_cmd_output_dict={
-                _ACM_SUB_CMD: CmdOutput(json.dumps(_acm_subscriptions(include_acm=True))),
-                _ACM_CSV_CMD: CmdOutput(json.dumps(_acm_csv_response())),
-            },
-        ),
-        RuleScenarioParams(
-            "ACM operator installed, CSV succeeded via pattern fallback (no installedCSV)",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(
-                    return_value=[
-                        create_mock_acm_pod("multiclusterhub-operator-abc123", "Running", True),
-                    ]
-                ),
-            },
-            oc_cmd_output_dict={
-                _ACM_SUB_CMD: CmdOutput(json.dumps(_acm_subscriptions(include_acm=True, installed_csv=None))),
-                _ACM_CSV_CMD: CmdOutput(json.dumps(_acm_csv_response())),
-            },
-        ),
-    ]
-
-    scenario_prerequisite_not_fulfilled = [
-        RuleScenarioParams(
-            "ACM operator subscription not found",
-            oc_cmd_output_dict={
-                _ACM_SUB_CMD: CmdOutput(json.dumps(_acm_subscriptions(include_acm=False))),
-            },
-        ),
-        RuleScenarioParams(
-            "no subscriptions exist in cluster",
-            oc_cmd_output_dict={
-                _ACM_SUB_CMD: CmdOutput(json.dumps({"items": []})),
-            },
-        ),
-    ]
-
-    scenario_failed = [
-        RuleScenarioParams(
-            "ACM CSV not found in namespace",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(
-                    return_value=[
-                        create_mock_acm_pod("multiclusterhub-operator-abc123", "Running", True),
-                    ]
-                ),
-            },
-            oc_cmd_output_dict={
-                _ACM_SUB_CMD: CmdOutput(json.dumps(_acm_subscriptions(include_acm=True))),
-                _ACM_CSV_CMD: CmdOutput(json.dumps(_acm_csv_response(include_csv=False))),
-            },
-            failed_msg=(
-                "No ClusterServiceVersion matching 'advanced-cluster-management' "
-                "found in open-cluster-management namespace"
-            ),
-        ),
-        RuleScenarioParams(
-            "ACM CSV in Failed phase",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(
-                    return_value=[
-                        create_mock_acm_pod("multiclusterhub-operator-abc123", "Running", True),
-                    ]
-                ),
-            },
-            oc_cmd_output_dict={
-                _ACM_SUB_CMD: CmdOutput(json.dumps(_acm_subscriptions(include_acm=True))),
-                _ACM_CSV_CMD: CmdOutput(json.dumps(_acm_csv_response(phase="Failed"))),
-            },
-            failed_msg=(
-                "ACM ClusterServiceVersion is not in Succeeded phase:\n"
-                "  advanced-cluster-management.v2.12.0 - Phase: Failed, Reason: InstallFailed, Message: install failed"
-            ),
-        ),
-        RuleScenarioParams(
-            "ACM CSV succeeded but no pods found",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(return_value=[]),
-            },
-            oc_cmd_output_dict={
-                _ACM_SUB_CMD: CmdOutput(json.dumps(_acm_subscriptions(include_acm=True))),
-                _ACM_CSV_CMD: CmdOutput(json.dumps(_acm_csv_response())),
-            },
-            failed_msg="No pods found in open-cluster-management namespace. ACM operator may not be fully deployed.",
-        ),
-        RuleScenarioParams(
-            "ACM CSV succeeded but some pods are not running",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(
-                    return_value=[
-                        create_mock_acm_pod("multiclusterhub-operator-abc123", "Running", True),
-                        create_mock_acm_pod("cluster-manager-xyz789", "Pending", True),
-                    ]
-                ),
-            },
-            oc_cmd_output_dict={
-                _ACM_SUB_CMD: CmdOutput(json.dumps(_acm_subscriptions(include_acm=True))),
-                _ACM_CSV_CMD: CmdOutput(json.dumps(_acm_csv_response())),
-            },
-            failed_msg=(
-                "ACM operator has unhealthy pods in open-cluster-management namespace:\n"
-                "  cluster-manager-xyz789 - Phase: Pending"
-            ),
-        ),
-        RuleScenarioParams(
-            "ACM CSV succeeded but containers not ready",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(
-                    return_value=[
-                        create_mock_acm_pod("multiclusterhub-operator-abc123", "Running", False),
-                    ]
-                ),
-            },
-            oc_cmd_output_dict={
-                _ACM_SUB_CMD: CmdOutput(json.dumps(_acm_subscriptions(include_acm=True))),
-                _ACM_CSV_CMD: CmdOutput(json.dumps(_acm_csv_response())),
-            },
-            failed_msg=(
-                "ACM operator has unhealthy pods in open-cluster-management namespace:\n"
-                "  multiclusterhub-operator-abc123 - Running, Not all containers ready"
-            ),
-        ),
-        RuleScenarioParams(
-            "ACM CSV succeeded but pod status unknown",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(
-                    return_value=[
-                        create_mock_acm_pod("multiclusterhub-operator-abc123", "Succeeded", True),
-                    ]
-                ),
-            },
-            oc_cmd_output_dict={
-                _ACM_SUB_CMD: CmdOutput(json.dumps(_acm_subscriptions(include_acm=True))),
-                _ACM_CSV_CMD: CmdOutput(json.dumps(_acm_csv_response())),
-            },
-            failed_msg="Failed to evaluate status for ACM pod(s):\n  multiclusterhub-operator-abc123",
-        ),
-        RuleScenarioParams(
-            "ACM CSV succeeded but mixed unknown and unhealthy pods",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(
-                    return_value=[
-                        create_mock_acm_pod("completed-job-pod", "Succeeded", True),
-                        create_mock_acm_pod("cluster-manager-xyz789", "Pending", True),
-                    ]
-                ),
-            },
-            oc_cmd_output_dict={
-                _ACM_SUB_CMD: CmdOutput(json.dumps(_acm_subscriptions(include_acm=True))),
-                _ACM_CSV_CMD: CmdOutput(json.dumps(_acm_csv_response())),
-            },
-            failed_msg=(
-                "Failed to evaluate status for ACM pod(s):\n"
-                "  completed-job-pod\n\n"
-                "ACM operator has unhealthy pods in open-cluster-management namespace:\n"
-                "  cluster-manager-xyz789 - Phase: Pending"
-            ),
-        ),
-        RuleScenarioParams(
-            "ACM CSV failed and pods unhealthy",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(
-                    return_value=[
-                        create_mock_acm_pod("multiclusterhub-operator-abc123", "Pending", True),
-                    ]
-                ),
-            },
-            oc_cmd_output_dict={
-                _ACM_SUB_CMD: CmdOutput(json.dumps(_acm_subscriptions(include_acm=True))),
-                _ACM_CSV_CMD: CmdOutput(json.dumps(_acm_csv_response(phase="Failed"))),
-            },
-            failed_msg=(
-                "ACM ClusterServiceVersion is not in Succeeded phase:\n"
-                "  advanced-cluster-management.v2.12.0 - Phase: Failed, "
-                "Reason: InstallFailed, Message: install failed\n\n"
-                "ACM operator has unhealthy pods in open-cluster-management namespace:\n"
-                "  multiclusterhub-operator-abc123 - Phase: Pending"
-            ),
-        ),
-    ]
-
-    @pytest.mark.parametrize("scenario_params", scenario_prerequisite_fulfilled)
-    def test_prerequisite_fulfilled(self, scenario_params, tested_object):
-        """Test that prerequisite is met when ACM operator subscription exists."""
-        RuleTestBase.test_prerequisite_fulfilled(self, scenario_params, tested_object)
-
-    @pytest.mark.parametrize("scenario_params", scenario_prerequisite_not_fulfilled)
-    def test_prerequisite_not_fulfilled(self, scenario_params, tested_object):
-        """Test that prerequisite is not met when ACM operator is not installed."""
-        RuleTestBase.test_prerequisite_not_fulfilled(self, scenario_params, tested_object)
-
-    @pytest.mark.parametrize("scenario_params", scenario_passed)
-    def test_scenario_passed(self, scenario_params, tested_object):
-        """Test that rule passes when ACM CSV is succeeded and all pods are healthy."""
-        RuleTestBase.test_scenario_passed(self, scenario_params, tested_object)
-
-    @pytest.mark.parametrize("scenario_params", scenario_failed)
-    def test_scenario_failed(self, scenario_params, tested_object):
-        """Test that rule fails when ACM CSV or pods are unhealthy."""
-        RuleTestBase.test_scenario_failed(self, scenario_params, tested_object)
-
-
-def create_mock_far_pod(name, phase, all_containers_ready=True):
-    """Create a mock FAR pod object."""
-    mock_pod = Mock()
-    container_statuses = [
-        {"ready": all_containers_ready},
-    ]
-    mock_pod.as_dict.return_value = {
-        "metadata": {"namespace": "openshift-workload-availability", "name": name},
-        "status": {
-            "phase": phase,
-            "containerStatuses": container_statuses,
-        },
-    }
-    return mock_pod
-
-
-def _far_subscriptions(include_far=True):
-    """Build a subscriptions response, optionally including the FAR subscription."""
-    items = []
-    if include_far:
-        items.append(
-            {
-                "metadata": {
-                    "name": "far-sub",
-                    "namespace": "openshift-workload-availability",
-                },
-                "spec": {
-                    "name": "fence-agents-remediation",
-                    "source": "redhat-operators",
-                },
-            }
-        )
-    return {"items": items}
-
-
-class TestVerifyFarOperatorHealth(RuleTestBase):
-    """Tests for VerifyFarOperatorHealth rule."""
-
-    tested_type = VerifyFarOperatorHealth
-
-    scenario_prerequisite_fulfilled = [
-        RuleScenarioParams(
-            "FAR operator subscription found",
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_far_subscriptions(include_far=True))),
-            },
-        ),
-    ]
-
-    scenario_passed = [
-        RuleScenarioParams(
-            "FAR operator installed and all pods healthy",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(
-                    return_value=[
-                        create_mock_far_pod(
-                            "fence-agents-remediation-controller-manager-abc123",
-                            "Running",
-                            True,
-                        ),
-                        create_mock_far_pod("fence-agents-remediation-worker-xyz789", "Running", True),
-                    ]
-                ),
-            },
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_far_subscriptions(include_far=True))),
-            },
-        ),
-    ]
-
-    scenario_prerequisite_not_fulfilled = [
-        RuleScenarioParams(
-            "FAR operator subscription not found",
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_far_subscriptions(include_far=False))),
-            },
-        ),
-        RuleScenarioParams(
-            "no subscriptions exist in cluster",
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps({"items": []})),
-            },
-        ),
-    ]
-
-    scenario_failed = [
-        RuleScenarioParams(
-            "FAR operator installed but no pods found",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(return_value=[]),
-            },
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_far_subscriptions(include_far=True))),
-            },
-            failed_msg="No pods found in openshift-workload-availability namespace."
-            " FAR operator may not be fully deployed.",
-        ),
-        RuleScenarioParams(
-            "FAR operator installed but some pods are not running",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(
-                    return_value=[
-                        create_mock_far_pod(
-                            "fence-agents-remediation-controller-manager-abc123",
-                            "Running",
-                            True,
-                        ),
-                        create_mock_far_pod("fence-agents-remediation-worker-xyz789", "Pending", True),
-                    ]
-                ),
-            },
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_far_subscriptions(include_far=True))),
-            },
-            failed_msg="FAR operator has unhealthy pods in openshift-workload-availability namespace:\n"
-            "  fence-agents-remediation-worker-xyz789 - Phase: Pending",
-        ),
-        RuleScenarioParams(
-            "FAR operator installed but containers not ready",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(
-                    return_value=[
-                        create_mock_far_pod(
-                            "fence-agents-remediation-controller-manager-abc123",
-                            "Running",
-                            False,
-                        ),
-                    ]
-                ),
-            },
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_far_subscriptions(include_far=True))),
-            },
-            failed_msg="FAR operator has unhealthy pods in openshift-workload-availability namespace:\n"
-            "  fence-agents-remediation-controller-manager-abc123 - Running, Not all containers ready",
-        ),
-        RuleScenarioParams(
-            "FAR operator installed but pod status unknown",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(
-                    return_value=[
-                        create_mock_far_pod(
-                            "fence-agents-remediation-controller-manager-abc123",
-                            "Succeeded",
-                            True,
-                        ),
-                    ]
-                ),
-            },
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_far_subscriptions(include_far=True))),
-            },
-            failed_msg="Failed to evaluate status for FAR pod(s):\n"
-            "  fence-agents-remediation-controller-manager-abc123",
-        ),
-        RuleScenarioParams(
-            "FAR operator installed with unknown and unhealthy pods",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(
-                    return_value=[
-                        create_mock_far_pod(
-                            "fence-agents-remediation-controller-manager-abc123",
-                            "Succeeded",
-                            True,
-                        ),
-                        create_mock_far_pod("fence-agents-remediation-worker-xyz789", "Running", False),
-                    ]
-                ),
-            },
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_far_subscriptions(include_far=True))),
-            },
-            failed_msg="Failed to evaluate status for FAR pod(s):\n"
-            "  fence-agents-remediation-controller-manager-abc123\n\n"
-            "FAR operator has unhealthy pods in openshift-workload-availability namespace:\n"
-            "  fence-agents-remediation-worker-xyz789 - Running, Not all containers ready",
-        ),
-    ]
-
-    @pytest.mark.parametrize("scenario_params", scenario_prerequisite_fulfilled)
-    def test_prerequisite_fulfilled(self, scenario_params, tested_object):
-        """Test that prerequisite is met when FAR operator is installed."""
-        RuleTestBase.test_prerequisite_fulfilled(self, scenario_params, tested_object)
-
-    @pytest.mark.parametrize("scenario_params", scenario_prerequisite_not_fulfilled)
-    def test_prerequisite_not_fulfilled(self, scenario_params, tested_object):
-        """Test that prerequisite is not met when FAR operator is not installed."""
-        RuleTestBase.test_prerequisite_not_fulfilled(self, scenario_params, tested_object)
-
-    @pytest.mark.parametrize("scenario_params", scenario_passed)
-    def test_scenario_passed(self, scenario_params, tested_object):
-        """Test that rule passes when all FAR pods are healthy."""
-        RuleTestBase.test_scenario_passed(self, scenario_params, tested_object)
-
-    @pytest.mark.parametrize("scenario_params", scenario_failed)
-    def test_scenario_failed(self, scenario_params, tested_object):
-        """Test that rule fails when FAR pods are unhealthy or missing."""
-        RuleTestBase.test_scenario_failed(self, scenario_params, tested_object)
-
-
-def _far_subscription_response(has_far=True):
-    """Build OLM subscription list response."""
-    items = []
-    if has_far:
-        items.append(
-            {
-                "metadata": {
-                    "name": "fence-agents-remediation",
-                    "namespace": "openshift-workload-availability",
-                },
-                "spec": {"name": "fence-agents-remediation"},
-            }
-        )
-    return {"items": items}
-
-
-def _far_subscription_response_custom_name():
-    """Build OLM subscription list with custom metadata.name but correct spec.name."""
-    return {
-        "items": [
-            {
-                "metadata": {
-                    "name": "my-custom-far-sub",
-                    "namespace": "openshift-workload-availability",
-                },
-                "spec": {"name": "fence-agents-remediation"},
-            }
-        ]
-    }
-
-
-def _create_far_pod(
-    name,
-    run_as_non_root=True,
-    containers_run_as_user=None,
-    has_security_context=True,
-    has_run_as_non_root=True,
-    has_containers=True,
-    init_containers_run_as_user=None,
-):
-    """Create a mock FAR pod object for security context tests.
-
-    Args:
-        name: Pod name
-        run_as_non_root: Value for pod-level runAsNonRoot
-        containers_run_as_user: List of runAsUser values per container (None means no securityContext)
-        has_security_context: Whether pod has a securityContext at all
-        has_run_as_non_root: Whether runAsNonRoot is present in securityContext
-        has_containers: Whether the pod has containers
-        init_containers_run_as_user: List of runAsUser values per init container (None means no initContainers)
-    """
-    mock_pod = Mock()
-    spec = {}
-
-    if has_security_context:
-        sc = {}
-        if has_run_as_non_root:
-            sc["runAsNonRoot"] = run_as_non_root
-        spec["securityContext"] = sc
-    else:
-        spec["securityContext"] = None
-
-    if has_containers:
-        containers = []
-        if containers_run_as_user is None:
-            containers_run_as_user = [1000]
-        for uid in containers_run_as_user:
-            container = {"name": f"container-{uid}"}
-            if uid is not None:
-                container["securityContext"] = {"runAsUser": uid}
-            else:
-                container["securityContext"] = None
-            containers.append(container)
-        spec["containers"] = containers
-    else:
-        spec["containers"] = []
-
-    if init_containers_run_as_user is not None:
-        init_containers = []
-        for uid in init_containers_run_as_user:
-            ic = {"name": f"init-container-{uid}"}
-            if uid is not None:
-                ic["securityContext"] = {"runAsUser": uid}
-            else:
-                ic["securityContext"] = None
-            init_containers.append(ic)
-        spec["initContainers"] = init_containers
-
-    mock_pod.name.return_value = name
-    mock_pod.as_dict.return_value = {
-        "metadata": {"name": name, "namespace": "openshift-workload-availability"},
-        "spec": spec,
-    }
-    return mock_pod
-
-
 def create_mock_infrastructure_for_far(topology):
     """Create a mock infrastructure object for FAR tests."""
     mock_infra = Mock()
@@ -2967,10 +2344,10 @@ class TestVerifyFARControllerReplicas(RuleTestBase):
                 "oc_api.get_all_deployments": Mock(
                     return_value=[
                         create_mock_deployment(
-                            "fence-agents-remediation-controller-manager",
-                            "openshift-workload-availability",
-                            spec={"replicas": 2},
-                            status={"readyReplicas": 2},
+                            VerifyFARControllerReplicas.FAR_DEPLOYMENT_NAME,
+                            VerifyFARControllerReplicas.FAR_NAMESPACE,
+                            spec={"replicas": VerifyFARControllerReplicas.EXPECTED_REPLICAS},
+                            status={"readyReplicas": VerifyFARControllerReplicas.EXPECTED_REPLICAS},
                         ),
                     ]
                 ),
@@ -2993,14 +2370,14 @@ class TestVerifyFARControllerReplicas(RuleTestBase):
         RuleScenarioParams(
             "FAR deployment has 2 replicas and all are ready",
             tested_object_mock_dict={
-                "oc_api.select_resources": Mock(return_value=create_mock_infrastructure_for_far("HighlyAvailable")),
+                "oc_api.select_single_resource": Mock(return_value=create_mock_infrastructure_for_far("HighlyAvailable")),
                 "oc_api.get_all_deployments": Mock(
                     return_value=[
                         create_mock_deployment(
-                            "fence-agents-remediation-controller-manager",
-                            "openshift-workload-availability",
-                            spec={"replicas": 2},
-                            status={"readyReplicas": 2},
+                            VerifyFARControllerReplicas.FAR_DEPLOYMENT_NAME,
+                            VerifyFARControllerReplicas.FAR_NAMESPACE,
+                            spec={"replicas": VerifyFARControllerReplicas.EXPECTED_REPLICAS},
+                            status={"readyReplicas": VerifyFARControllerReplicas.EXPECTED_REPLICAS},
                         ),
                     ]
                 ),
@@ -3011,14 +2388,27 @@ class TestVerifyFARControllerReplicas(RuleTestBase):
     # Test: Rule failed - Wrong replica count
     scenario_failed = [
         RuleScenarioParams(
+        "FAR deployment disappears before rule execution",
+        tested_object_mock_dict={
+                "oc_api.select_single_resource": Mock(
+                return_value=create_mock_infrastructure_for_far("HighlyAvailable")
+                ),
+                "oc_api.get_all_deployments": Mock(return_value=[]),
+            },
+            failed_msg=(
+                "FAR deployment "
+                "'fence-agents-remediation-controller-manager' not found"
+            ),
+        ),
+        RuleScenarioParams(
             "FAR deployment has wrong spec replicas",
             tested_object_mock_dict={
-                "oc_api.select_resources": Mock(return_value=create_mock_infrastructure_for_far("HighlyAvailable")),
+                "oc_api.select_single_resource": Mock(return_value=create_mock_infrastructure_for_far("HighlyAvailable")),
                 "oc_api.get_all_deployments": Mock(
                     return_value=[
                         create_mock_deployment(
-                            "fence-agents-remediation-controller-manager",
-                            "openshift-workload-availability",
+                            VerifyFARControllerReplicas.FAR_DEPLOYMENT_NAME,
+                            VerifyFARControllerReplicas.FAR_NAMESPACE,
                             spec={"replicas": 1},
                             status={"readyReplicas": 1},
                         ),
@@ -3030,13 +2420,13 @@ class TestVerifyFARControllerReplicas(RuleTestBase):
         RuleScenarioParams(
             "FAR deployment has correct spec but not all replicas ready",
             tested_object_mock_dict={
-                "oc_api.select_resources": Mock(return_value=create_mock_infrastructure_for_far("HighlyAvailable")),
+                "oc_api.select_single_resource": Mock(return_value=create_mock_infrastructure_for_far("HighlyAvailable")),
                 "oc_api.get_all_deployments": Mock(
                     return_value=[
                         create_mock_deployment(
-                            "fence-agents-remediation-controller-manager",
-                            "openshift-workload-availability",
-                            spec={"replicas": 2},
+                            VerifyFARControllerReplicas.FAR_DEPLOYMENT_NAME,
+                            VerifyFARControllerReplicas.FAR_NAMESPACE,
+                            spec={"replicas": VerifyFARControllerReplicas.EXPECTED_REPLICAS},
                             status={"readyReplicas": 1},
                         ),
                     ]
@@ -3068,12 +2458,12 @@ class TestVerifyFARControllerReplicas(RuleTestBase):
 
     def test_sno_cluster_skipped(self, tested_object):
         """Test that rule is skipped on SNO (Single Node OpenShift) cluster."""
-        tested_object.oc_api.select_resources = Mock(return_value=create_mock_infrastructure_for_far("SingleReplica"))
+        tested_object.oc_api.select_single_resource = Mock(return_value=create_mock_infrastructure_for_far("SingleReplica"))
         tested_object.oc_api.get_all_deployments = Mock(
             return_value=[
                 create_mock_deployment(
-                    "fence-agents-remediation-controller-manager",
-                    "openshift-workload-availability",
+                    VerifyFARControllerReplicas.FAR_DEPLOYMENT_NAME,
+                    VerifyFARControllerReplicas.FAR_NAMESPACE,
                     spec={"replicas": 1},
                     status={"readyReplicas": 1},
                 ),
@@ -3083,782 +2473,3 @@ class TestVerifyFARControllerReplicas(RuleTestBase):
         result = tested_object.run_rule()
         assert result.status == Status.SKIP
         assert "SNO" in result.message or "Single Node OpenShift" in result.message
-
-
-class TestVerifyFarContainerNonRoot(RuleTestBase):
-    """Test VerifyFarContainerNonRoot rule."""
-
-    tested_type = VerifyFarContainerNonRoot
-
-    scenario_passed = [
-        RuleScenarioParams(
-            "FAR pod runs as non-root with proper security context",
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_far_subscription_response(has_far=True))),
-            },
-            tested_object_mock_dict={
-                "oc_api.get_pods": Mock(
-                    return_value=[
-                        _create_far_pod(
-                            "far-controller-manager-abc123",
-                            run_as_non_root=True,
-                            containers_run_as_user=[1000],
-                        ),
-                    ]
-                ),
-            },
-        ),
-        RuleScenarioParams(
-            "multiple FAR pods all run as non-root",
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_far_subscription_response(has_far=True))),
-            },
-            tested_object_mock_dict={
-                "oc_api.get_pods": Mock(
-                    return_value=[
-                        _create_far_pod(
-                            "far-controller-manager-abc123",
-                            run_as_non_root=True,
-                            containers_run_as_user=[1000],
-                        ),
-                        _create_far_pod(
-                            "far-controller-manager-def456",
-                            run_as_non_root=True,
-                            containers_run_as_user=[1000, 65534],
-                        ),
-                    ]
-                ),
-            },
-        ),
-    ]
-
-    scenario_prerequisite_not_fulfilled = [
-        RuleScenarioParams(
-            "FAR operator subscription not found",
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_far_subscription_response(has_far=False))),
-            },
-        ),
-    ]
-
-    scenario_prerequisite_fulfilled = [
-        RuleScenarioParams(
-            "FAR operator subscription exists",
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_far_subscription_response(has_far=True))),
-            },
-        ),
-        RuleScenarioParams(
-            "FAR subscription with custom metadata.name but correct spec.name",
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_far_subscription_response_custom_name())),
-            },
-        ),
-    ]
-
-    scenario_failed = [
-        RuleScenarioParams(
-            "no FAR pods found",
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_far_subscription_response(has_far=True))),
-            },
-            tested_object_mock_dict={
-                "oc_api.get_pods": Mock(return_value=[]),
-            },
-            failed_msg="No FAR pods found with label app.kubernetes.io/name=fence-agents-remediation-operator",
-        ),
-        RuleScenarioParams(
-            "FAR pod has nil SecurityContext",
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_far_subscription_response(has_far=True))),
-            },
-            tested_object_mock_dict={
-                "oc_api.get_pods": Mock(
-                    return_value=[
-                        _create_far_pod("far-pod-1", has_security_context=False),
-                    ]
-                ),
-            },
-            failed_msg="FAR operator pods doesn't have proper security context:\n- Pod far-pod-1 has nil SecurityContext\n",
-        ),
-        RuleScenarioParams(
-            "FAR pod has nil runAsNonRoot",
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_far_subscription_response(has_far=True))),
-            },
-            tested_object_mock_dict={
-                "oc_api.get_pods": Mock(
-                    return_value=[
-                        _create_far_pod("far-pod-1", has_run_as_non_root=False),
-                    ]
-                ),
-            },
-            failed_msg="FAR operator pods doesn't have proper security context:\n- Pod far-pod-1 has nil runAsNonRoot\n",
-        ),
-        RuleScenarioParams(
-            "FAR pod has runAsNonRoot set to false",
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_far_subscription_response(has_far=True))),
-            },
-            tested_object_mock_dict={
-                "oc_api.get_pods": Mock(
-                    return_value=[
-                        _create_far_pod("far-pod-1", run_as_non_root=False),
-                    ]
-                ),
-            },
-            failed_msg="FAR operator pods doesn't have proper security context:\n"
-            "- Incorrect runAsNonRoot for pod far-pod-1. Expected true, found: False\n",
-        ),
-        RuleScenarioParams(
-            "FAR pod has no containers",
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_far_subscription_response(has_far=True))),
-            },
-            tested_object_mock_dict={
-                "oc_api.get_pods": Mock(
-                    return_value=[
-                        _create_far_pod("far-pod-1", has_containers=False),
-                    ]
-                ),
-            },
-            failed_msg="FAR operator pods doesn't have proper security context:\n- Pod far-pod-1 has no containers\n",
-        ),
-        RuleScenarioParams(
-            "FAR container runs as root (runAsUser=0)",
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_far_subscription_response(has_far=True))),
-            },
-            tested_object_mock_dict={
-                "oc_api.get_pods": Mock(
-                    return_value=[
-                        _create_far_pod(
-                            "far-pod-1",
-                            run_as_non_root=True,
-                            containers_run_as_user=[0],
-                        ),
-                    ]
-                ),
-            },
-            failed_msg="FAR operator pods doesn't have proper security context:\n"
-            "- Container 'container-0' in pod far-pod-1 runs as root (runAsUser=0)\n",
-        ),
-        RuleScenarioParams(
-            "FAR init container runs as root (runAsUser=0)",
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_far_subscription_response(has_far=True))),
-            },
-            tested_object_mock_dict={
-                "oc_api.get_pods": Mock(
-                    return_value=[
-                        _create_far_pod(
-                            "far-pod-1",
-                            run_as_non_root=True,
-                            containers_run_as_user=[1000],
-                            init_containers_run_as_user=[0],
-                        ),
-                    ]
-                ),
-            },
-            failed_msg="FAR operator pods doesn't have proper security context:\n"
-            "- Container 'init-container-0' in pod far-pod-1 runs as root (runAsUser=0)\n",
-        ),
-        RuleScenarioParams(
-            "mixed failures - nil SecurityContext and root container",
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_far_subscription_response(has_far=True))),
-            },
-            tested_object_mock_dict={
-                "oc_api.get_pods": Mock(
-                    return_value=[
-                        _create_far_pod("far-pod-1", has_security_context=False),
-                        _create_far_pod(
-                            "far-pod-2",
-                            run_as_non_root=True,
-                            containers_run_as_user=[0, 1000],
-                        ),
-                    ]
-                ),
-            },
-            failed_msg="FAR operator pods doesn't have proper security context:\n"
-            "- Pod far-pod-1 has nil SecurityContext\n"
-            "- Container 'container-0' in pod far-pod-2 runs as root (runAsUser=0)\n",
-        ),
-        RuleScenarioParams(
-            "FAR container has invalid runAsUser (negative value)",
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_far_subscription_response(has_far=True))),
-            },
-            tested_object_mock_dict={
-                "oc_api.get_pods": Mock(
-                    return_value=[
-                        _create_far_pod(
-                            "far-pod-1",
-                            run_as_non_root=True,
-                            containers_run_as_user=[-1],
-                        ),
-                    ]
-                ),
-            },
-            failed_msg="FAR operator pods doesn't have proper security context:\n"
-            "- Container 'container--1' in pod far-pod-1 has invalid runAsUser: -1\n",
-        ),
-    ]
-
-    @pytest.mark.parametrize("scenario_params", scenario_prerequisite_not_fulfilled)
-    def test_prerequisite_not_fulfilled(self, scenario_params, tested_object):
-        RuleTestBase.test_prerequisite_not_fulfilled(self, scenario_params, tested_object)
-
-    @pytest.mark.parametrize("scenario_params", scenario_prerequisite_fulfilled)
-    def test_prerequisite_fulfilled(self, scenario_params, tested_object):
-        RuleTestBase.test_prerequisite_fulfilled(self, scenario_params, tested_object)
-
-    @pytest.mark.parametrize("scenario_params", scenario_passed)
-    def test_scenario_passed(self, scenario_params, tested_object):
-        RuleTestBase.test_scenario_passed(self, scenario_params, tested_object)
-
-    @pytest.mark.parametrize("scenario_params", scenario_failed)
-    def test_scenario_failed(self, scenario_params, tested_object):
-        RuleTestBase.test_scenario_failed(self, scenario_params, tested_object)
-
-
-def create_mock_nmo_pod(name, phase, all_containers_ready=True):
-    """Create a mock NMO pod object."""
-    mock_pod = Mock()
-    container_statuses = [
-        {"ready": all_containers_ready},
-    ]
-    mock_pod.as_dict.return_value = {
-        "metadata": {"namespace": "openshift-workload-availability", "name": name},
-        "status": {
-            "phase": phase,
-            "containerStatuses": container_statuses,
-        },
-    }
-    return mock_pod
-
-
-def _nmo_subscriptions(include_nmo=True):
-    """Build a subscriptions response, optionally including the NMO subscription."""
-    items = []
-    if include_nmo:
-        items.append(
-            {
-                "metadata": {
-                    "name": "nmo-sub",
-                    "namespace": "openshift-workload-availability",
-                },
-                "spec": {
-                    "name": "node-maintenance-operator",
-                    "source": "redhat-operators",
-                },
-            }
-        )
-    return {"items": items}
-
-
-class TestVerifyNmoOperatorHealth(RuleTestBase):
-    """Tests for VerifyNmoOperatorHealth rule."""
-
-    tested_type = VerifyNmoOperatorHealth
-
-    scenario_prerequisite_fulfilled = [
-        RuleScenarioParams(
-            "NMO operator subscription found",
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_nmo_subscriptions(include_nmo=True))),
-            },
-        ),
-    ]
-
-    scenario_passed = [
-        RuleScenarioParams(
-            "NMO operator installed and all pods healthy",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(
-                    return_value=[
-                        create_mock_nmo_pod(
-                            "node-maintenance-operator-controller-manager-abc123",
-                            "Running",
-                            True,
-                        ),
-                    ]
-                ),
-            },
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_nmo_subscriptions(include_nmo=True))),
-            },
-        ),
-    ]
-
-    scenario_prerequisite_not_fulfilled = [
-        RuleScenarioParams(
-            "NMO operator subscription not found",
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_nmo_subscriptions(include_nmo=False))),
-            },
-        ),
-        RuleScenarioParams(
-            "no subscriptions exist in cluster",
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps({"items": []})),
-            },
-        ),
-    ]
-
-    scenario_failed = [
-        RuleScenarioParams(
-            "NMO operator installed but no pods found",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(return_value=[]),
-            },
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_nmo_subscriptions(include_nmo=True))),
-            },
-            failed_msg="No pods found in openshift-workload-availability namespace."
-            " NMO operator may not be fully deployed.",
-        ),
-        RuleScenarioParams(
-            "NMO operator installed but some pods are not running",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(
-                    return_value=[
-                        create_mock_nmo_pod(
-                            "node-maintenance-operator-controller-manager-abc123",
-                            "Running",
-                            True,
-                        ),
-                        create_mock_nmo_pod("node-maintenance-operator-worker-xyz789", "Pending", True),
-                    ]
-                ),
-            },
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_nmo_subscriptions(include_nmo=True))),
-            },
-            failed_msg="NMO operator has unhealthy pods in openshift-workload-availability namespace:\n"
-            "  node-maintenance-operator-worker-xyz789 - Phase: Pending",
-        ),
-        RuleScenarioParams(
-            "NMO operator installed but containers not ready",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(
-                    return_value=[
-                        create_mock_nmo_pod(
-                            "node-maintenance-operator-controller-manager-abc123",
-                            "Running",
-                            False,
-                        ),
-                    ]
-                ),
-            },
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_nmo_subscriptions(include_nmo=True))),
-            },
-            failed_msg="NMO operator has unhealthy pods in openshift-workload-availability namespace:\n"
-            "  node-maintenance-operator-controller-manager-abc123 - Running, Not all containers ready",
-        ),
-        RuleScenarioParams(
-            "NMO operator installed but pod status unknown",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(
-                    return_value=[
-                        create_mock_nmo_pod(
-                            "node-maintenance-operator-controller-manager-abc123",
-                            "Succeeded",
-                            True,
-                        ),
-                    ]
-                ),
-            },
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_nmo_subscriptions(include_nmo=True))),
-            },
-            failed_msg="Failed to evaluate status for NMO pod(s):\n"
-            "  node-maintenance-operator-controller-manager-abc123",
-        ),
-        RuleScenarioParams(
-            "NMO operator installed with unknown and unhealthy pods",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(
-                    return_value=[
-                        create_mock_nmo_pod(
-                            "node-maintenance-operator-controller-manager-abc123",
-                            "Succeeded",
-                            True,
-                        ),
-                        create_mock_nmo_pod("node-maintenance-operator-worker-xyz789", "Running", False),
-                    ]
-                ),
-            },
-            oc_cmd_output_dict={
-                (
-                    "get",
-                    (
-                        "subscriptions.operators.coreos.com",
-                        "--all-namespaces",
-                        "-o",
-                        "json",
-                    ),
-                ): CmdOutput(json.dumps(_nmo_subscriptions(include_nmo=True))),
-            },
-            failed_msg="Failed to evaluate status for NMO pod(s):\n"
-            "  node-maintenance-operator-controller-manager-abc123\n\n"
-            "NMO operator has unhealthy pods in openshift-workload-availability namespace:\n"
-            "  node-maintenance-operator-worker-xyz789 - Running, Not all containers ready",
-        ),
-    ]
-
-    @pytest.mark.parametrize("scenario_params", scenario_prerequisite_fulfilled)
-    def test_prerequisite_fulfilled(self, scenario_params, tested_object):
-        """Test that prerequisite is met when NMO operator is installed."""
-        RuleTestBase.test_prerequisite_fulfilled(self, scenario_params, tested_object)
-
-    @pytest.mark.parametrize("scenario_params", scenario_prerequisite_not_fulfilled)
-    def test_prerequisite_not_fulfilled(self, scenario_params, tested_object):
-        """Test that prerequisite is not met when NMO operator is not installed."""
-        RuleTestBase.test_prerequisite_not_fulfilled(self, scenario_params, tested_object)
-
-    @pytest.mark.parametrize("scenario_params", scenario_passed)
-    def test_scenario_passed(self, scenario_params, tested_object):
-        """Test that rule passes when all NMO pods are healthy."""
-        RuleTestBase.test_scenario_passed(self, scenario_params, tested_object)
-
-    @pytest.mark.parametrize("scenario_params", scenario_failed)
-    def test_scenario_failed(self, scenario_params, tested_object):
-        """Test that rule fails when NMO pods are unhealthy or missing."""
-        RuleTestBase.test_scenario_failed(self, scenario_params, tested_object)
-def create_mock_mdr_pod(name, phase, all_containers_ready=True):
-    """Create a mock MDR pod object."""
-    mock_pod = Mock()
-    container_statuses = [
-        {"ready": all_containers_ready},
-    ]
-    mock_pod.as_dict.return_value = {
-        "metadata": {"namespace": "openshift-workload-availability", "name": name},
-        "status": {
-            "phase": phase,
-            "containerStatuses": container_statuses,
-        },
-    }
-    return mock_pod
-
-
-def _mdr_subscriptions(include_mdr=True):
-    """Build a subscriptions response, optionally including the MDR subscription."""
-    items = []
-    if include_mdr:
-        items.append(
-            {
-                "metadata": {"name": "mdr-sub", "namespace": "openshift-workload-availability"},
-                "spec": {"name": "openshift-workload-availability", "source": "redhat-operators"},
-            }
-        )
-    items.append(
-        {
-            "metadata": {"name": "other-operator", "namespace": "openshift-operators"},
-            "spec": {"name": "other", "source": "redhat-operators"},
-        }
-    )
-    return {"items": items}
-
-
-class TestVerifyMdrOperatorHealth(RuleTestBase):
-    """Test VerifyMdrOperatorHealth rule."""
-
-    tested_type = VerifyMdrOperatorHealth
-
-    scenario_passed = [
-        RuleScenarioParams(
-            "MDR operator installed and all pods are healthy",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(
-                    return_value=[
-                        create_mock_mdr_pod("mdr-controller-manager-abc123", "Running", True),
-                        create_mock_mdr_pod("mdr-worker-xyz789", "Running", True),
-                    ]
-                ),
-            },
-            oc_cmd_output_dict={
-                ("get", ("subscriptions.operators.coreos.com", "--all-namespaces", "-o", "json")): CmdOutput(
-                    json.dumps(_mdr_subscriptions(include_mdr=True))
-                ),
-            },
-        ),
-    ]
-
-    scenario_prerequisite_not_fulfilled = [
-        RuleScenarioParams(
-            "MDR operator subscription not found",
-            oc_cmd_output_dict={
-                ("get", ("subscriptions.operators.coreos.com", "--all-namespaces", "-o", "json")): CmdOutput(
-                    json.dumps(_mdr_subscriptions(include_mdr=False))
-                ),
-            },
-        ),
-        RuleScenarioParams(
-            "no subscriptions exist in cluster",
-            oc_cmd_output_dict={
-                ("get", ("subscriptions.operators.coreos.com", "--all-namespaces", "-o", "json")): CmdOutput(
-                    json.dumps({"items": []})
-                ),
-            },
-        ),
-    ]
-
-    scenario_failed = [
-        RuleScenarioParams(
-            "MDR operator installed but no pods found",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(return_value=[]),
-            },
-            oc_cmd_output_dict={
-                ("get", ("subscriptions.operators.coreos.com", "--all-namespaces", "-o", "json")): CmdOutput(
-                    json.dumps(_mdr_subscriptions(include_mdr=True))
-                ),
-            },
-            failed_msg="No pods found in openshift-workload-availability namespace. "
-            "Machine Deletion Remediation operator may not be fully deployed.",
-        ),
-        RuleScenarioParams(
-            "MDR operator installed but some pods are not running",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(
-                    return_value=[
-                        create_mock_mdr_pod("mdr-controller-manager-abc123", "Running", True),
-                        create_mock_mdr_pod("mdr-worker-xyz789", "Pending", True),
-                    ]
-                ),
-            },
-            oc_cmd_output_dict={
-                ("get", ("subscriptions.operators.coreos.com", "--all-namespaces", "-o", "json")): CmdOutput(
-                    json.dumps(_mdr_subscriptions(include_mdr=True))
-                ),
-            },
-            failed_msg="Machine Deletion Remediation operator has unhealthy pods in openshift-workload-availability namespace:\n"
-            "  mdr-worker-xyz789 - Phase: Pending",
-        ),
-        RuleScenarioParams(
-            "MDR operator installed but containers not ready",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(
-                    return_value=[
-                        create_mock_mdr_pod("mdr-controller-manager-abc123", "Running", False),
-                    ]
-                ),
-            },
-            oc_cmd_output_dict={
-                ("get", ("subscriptions.operators.coreos.com", "--all-namespaces", "-o", "json")): CmdOutput(
-                    json.dumps(_mdr_subscriptions(include_mdr=True))
-                ),
-            },
-            failed_msg="Machine Deletion Remediation operator has unhealthy pods in openshift-workload-availability namespace:\n"
-            "  mdr-controller-manager-abc123 - Running, Not all containers ready",
-        ),
-        RuleScenarioParams(
-            "MDR operator installed but pod status unknown",
-            tested_object_mock_dict={
-                "oc_api.get_all_pods": Mock(
-                    return_value=[
-                        create_mock_mdr_pod("mdr-controller-manager-abc123", "Succeeded", True),
-                    ]
-                ),
-            },
-            oc_cmd_output_dict={
-                ("get", ("subscriptions.operators.coreos.com", "--all-namespaces", "-o", "json")): CmdOutput(
-                    json.dumps(_mdr_subscriptions(include_mdr=True))
-                ),
-            },
-            failed_msg="Machine Deletion Remediation operator has pods in unexpected succeeded state:\n  mdr-controller-manager-abc123",
-        ),
-    ]
-
-    @pytest.mark.parametrize("scenario_params", scenario_prerequisite_not_fulfilled)
-    def test_prerequisite_not_fulfilled(self, scenario_params, tested_object):
-        """Test that prerequisite is not met when MDR operator is not installed."""
-        RuleTestBase.test_prerequisite_not_fulfilled(self, scenario_params, tested_object)
-
-    @pytest.mark.parametrize("scenario_params", scenario_passed)
-    def test_scenario_passed(self, scenario_params, tested_object):
-        """Test that rule passes when all MDR pods are healthy."""
-        RuleTestBase.test_scenario_passed(self, scenario_params, tested_object)
-
-    @pytest.mark.parametrize("scenario_params", scenario_failed)
-    def test_scenario_failed(self, scenario_params, tested_object):
-        """Test that rule fails when MDR pods are unhealthy or missing."""
-        RuleTestBase.test_scenario_failed(self, scenario_params, tested_object)

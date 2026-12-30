@@ -104,7 +104,7 @@ def get_dict_from_string(text: str, delimiter: str = None) -> Dict[str, Union[st
     Returns:
         Dictionary mapping keys to values (auto-converts values to int when possible)
     """
-    result = {}
+    result: Dict[str, Union[str, int]] = {}
     delimiter = delimiter or " "
 
     for line in text.splitlines():
@@ -165,6 +165,20 @@ def format_memory(value: str) -> str:
             return f"{formatted}{unit_name}"
 
     return value
+
+
+def get_node_role_labels(node_dict: dict) -> list:
+    """Extract sorted role names from a node's node-role.kubernetes.io/* labels.
+
+    Args:
+        node_dict: Node resource as a dict (e.g., from openshift_client's as_dict())
+
+    Returns:
+        Sorted list of role names (e.g., ["control-plane", "worker"]), empty if none
+    """
+    labels = node_dict.get("metadata", {}).get("labels", {})
+    role_prefix = "node-role.kubernetes.io/"
+    return sorted(key.removeprefix(role_prefix) for key in labels if key.startswith(role_prefix))
 
 
 def format_cpu(value: str) -> str:

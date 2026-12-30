@@ -16,7 +16,7 @@ Usage:
 
     class MyCollector(OrchestratorDataCollector):
         def collect_data(self):
-            network_obj = self.oc_api.select_resources("network.operator/cluster", single=True)
+            network_obj = self.oc_api.select_single_resource("network.operator/cluster")
             ...
 """
 
@@ -30,6 +30,7 @@ import openshift_client as oc
 
 from in_cluster_checks import global_config
 from in_cluster_checks.core.exceptions import UnExpectedSystemOutput
+from in_cluster_checks.core.process_limits import is_resource_limit_exception
 from in_cluster_checks.utils.parsing_utils import parse_json
 from in_cluster_checks.utils.safe_cmd_string import SafeCmdString
 
@@ -348,44 +349,22 @@ class OcApiUtils:
             # If parsing fails, return the original timestamp
             return creation_timestamp
 
-    def select_resources(
+    def _log_and_build_selector_kwargs(
         self,
         resource_type: str,
         namespace: str | None = None,
         labels: Dict[str, str] | None = None,
+        field_selector: Dict[str, str] | None = None,
         all_namespaces: bool = False,
-        timeout: int = 30,
-        single: bool = False,
-    ) -> list | Any | None:
-        """Execute oc.selector with consistent error handling and timeout management.
-
-        This is a generic wrapper around oc.selector() that provides:
-        - Consistent timeout management
-        - Standardized error handling with contextual logging
-        - Support for both .objects() (list) and .object() (single) patterns
-        - Validation of mutually exclusive parameters
-
-        Args:
-            resource_type: Resource type to select (e.g., "node", "pod", "network.operator/cluster")
-            namespace: Specific namespace to search in (mutually exclusive with all_namespaces)
-            labels: Dictionary of label selectors (e.g., {"app": "myapp"})
-            all_namespaces: Search across all namespaces (mutually exclusive with namespace)
-            timeout: Timeout in seconds (default: 30)
-            single: If True, return single object via .object() instead of list via .objects()
-
-        Returns:
-            - If single=True: Single resource object or None if not found
-            - If single=False: List of resource objects (empty list if none found)
+    ) -> Dict[str, Any]:
+        """Validate params, log the command, and build selector kwargs.
 
         Raises:
             ValueError: If both namespace and all_namespaces are specified
-            OpenShiftPythonException: If command fails (e.g., invalid resource type, timeout)
         """
-        # Validate mutually exclusive parameters
         if namespace and all_namespaces:
             raise ValueError("Cannot specify both 'namespace' and 'all_namespaces' parameters")
 
-        # Build command string for logging
         cmd_parts = ["oc", "get", resource_type]
         if namespace:
             cmd_parts.extend(["-n", namespace])
@@ -394,61 +373,156 @@ class OcApiUtils:
         if labels:
             label_str = ",".join([f"{k}={v}" for k, v in labels.items()])
             cmd_parts.extend(["-l", label_str])
+        if field_selector:
+            fs_str = ",".join(
+                f"{k.lstrip('!')}!={v}" if k.startswith("!") else f"{k}={v}" for k, v in field_selector.items()
+            )
+            cmd_parts.extend(["--field-selector", fs_str])
         cmd_str = " ".join(cmd_parts)
         self.operator._add_cmd_to_log(cmd_str)
 
-        # In debug mode, print command BEFORE execution
         self._debug_log(f"Executing command via oc.selector: {cmd_str}")
 
-        with oc.timeout(timeout):
-            # Build selector kwargs
-            selector_kwargs = {}
-            if labels:
-                selector_kwargs["labels"] = labels
-            if all_namespaces:
-                selector_kwargs["all_namespaces"] = True
+        selector_kwargs: Dict[str, Any] = {}
+        if labels:
+            selector_kwargs["labels"] = labels
+        if field_selector:
+            selector_kwargs["field_selectors"] = field_selector
+        if all_namespaces:
+            selector_kwargs["all_namespaces"] = True
 
-            # Create selector with appropriate context
+        return selector_kwargs
+
+    def select_resources(
+        self,
+        resource_type: str,
+        namespace: str | None = None,
+        labels: Dict[str, str] | None = None,
+        field_selector: Dict[str, str] | None = None,
+        all_namespaces: bool = False,
+        timeout: int = 30,
+    ) -> list[oc.APIObject]:
+        """Select multiple resources of a given type.
+
+        Args:
+            resource_type: Resource type to select (e.g., "node", "pod")
+            namespace: Specific namespace to search in (mutually exclusive with all_namespaces)
+            labels: Dictionary of label selectors (e.g., {"app": "myapp"})
+            field_selector: Dictionary of field selectors for server-side filtering.
+                           Prefix key with '!' for != logic.
+                           (e.g., {"!status.phase": "Succeeded"} for status.phase!=Succeeded)
+            all_namespaces: Search across all namespaces (mutually exclusive with namespace)
+            timeout: Timeout in seconds (default: 30)
+
+        Returns:
+            List of resource objects (empty list if none found)
+
+        Raises:
+            ValueError: If both namespace and all_namespaces are specified
+            OpenShiftPythonException: If command fails (e.g., invalid resource type, timeout)
+        """
+        selector_kwargs = self._log_and_build_selector_kwargs(
+            resource_type, namespace, labels, field_selector, all_namespaces
+        )
+
+        with oc.timeout(timeout):
             if namespace:
                 with oc.project(namespace):
-                    selector = oc.selector(resource_type, **selector_kwargs)
-                    result = selector.object(ignore_not_found=True) if single else selector.objects()
+                    result = oc.selector(resource_type, **selector_kwargs).objects()
             else:
-                selector = oc.selector(resource_type, **selector_kwargs)
-                result = selector.object(ignore_not_found=True) if single else selector.objects()
+                result = oc.selector(resource_type, **selector_kwargs).objects()
 
-            # In debug mode, print results after execution with limited fields
-            # Extract base resource type (e.g., "pod" from "pod" or "deployment" from "deployment.apps")
             base_type = resource_type.split("/")[-1].split(".")[0]
-
-            if single:
-                result_name = result.name() if result else "None"
-                self._debug_log(
-                    f"Command result: {result_name} (showing limited fields equivalent to -o wide)",
-                    obj=result,
-                    resource_type=base_type,
-                )
-            else:
-                msg = f"Found {len(result)} {base_type}(s) (showing limited fields equivalent to -o wide)"
-                self._debug_log(msg, obj=result, resource_type=base_type)
+            msg = f"Found {len(result)} {base_type}(s) (showing limited fields equivalent to -o wide)"
+            self._debug_log(msg, obj=result, resource_type=base_type)
 
             return result
 
-    def get_pods(self, namespace: str = None, labels: dict = None, timeout: int = 30) -> list:
-        """Get pods from namespace with optional label filtering.
+    def select_single_resource(
+        self,
+        resource_type: str,
+        namespace: str | None = None,
+        labels: Dict[str, str] | None = None,
+        field_selector: Dict[str, str] | None = None,
+        all_namespaces: bool = False,
+        timeout: int = 30,
+    ) -> Any | None:
+        """Select a single resource of a given type.
+
+        Args:
+            resource_type: Resource type to select (e.g., "network.operator/cluster")
+            namespace: Specific namespace to search in (mutually exclusive with all_namespaces)
+            labels: Dictionary of label selectors (e.g., {"app": "myapp"})
+            field_selector: Dictionary of field selectors for server-side filtering.
+                           Prefix key with '!' for != logic.
+                           (e.g., {"!status.phase": "Succeeded"} for status.phase!=Succeeded)
+            all_namespaces: Search across all namespaces (mutually exclusive with namespace)
+            timeout: Timeout in seconds (default: 30)
+
+        Returns:
+            Single resource object or None if not found
+
+        Raises:
+            ValueError: If both namespace and all_namespaces are specified
+            OpenShiftPythonException: If command fails (e.g., invalid resource type, timeout)
+        """
+        selector_kwargs = self._log_and_build_selector_kwargs(
+            resource_type, namespace, labels, field_selector, all_namespaces
+        )
+
+        with oc.timeout(timeout):
+            if namespace:
+                with oc.project(namespace):
+                    result = oc.selector(resource_type, **selector_kwargs).object(ignore_not_found=True)
+            else:
+                result = oc.selector(resource_type, **selector_kwargs).object(ignore_not_found=True)
+
+            base_type = resource_type.split("/")[-1].split(".")[0]
+            result_name = result.name() if result else "None"
+            self._debug_log(
+                f"Command result: {result_name} (showing limited fields equivalent to -o wide)",
+                obj=result,
+                resource_type=base_type,
+            )
+
+            return result
+
+    def get_pods(
+        self,
+        namespace: str = None,
+        labels: dict = None,
+        field_selector: Dict[str, str] | None = None,
+        timeout: int = 30,
+    ) -> list:
+        """Get pods from namespace with optional label and field selector filtering.
 
         Args:
             namespace: Namespace to search in. If None, searches all namespaces.
             labels: Optional dict of label selectors (e.g., {"app": "rook-ceph-tools"})
+            field_selector: Optional dict of field selectors for server-side filtering.
+                           Prefix key with '!' for != logic.
+                           (e.g., {"!status.phase": "Succeeded"} for status.phase!=Succeeded)
             timeout: Timeout in seconds (default: 30)
 
         Returns:
             List of pod objects, or empty list if none found
         """
         if namespace:
-            return self.select_resources("pod", namespace=namespace, labels=labels, timeout=timeout)
+            return self.select_resources(
+                "pod",
+                namespace=namespace,
+                labels=labels,
+                field_selector=field_selector,
+                timeout=timeout,
+            )
         else:
-            return self.select_resources("pod", labels=labels, all_namespaces=True, timeout=timeout)
+            return self.select_resources(
+                "pod",
+                labels=labels,
+                field_selector=field_selector,
+                all_namespaces=True,
+                timeout=timeout,
+            )
 
     def get_pod_name(self, namespace: str, labels: dict, log_errors: bool = True, timeout: int = 30) -> str | None:
         """Get pod name from a namespace using label selectors.
@@ -474,7 +548,7 @@ class OcApiUtils:
             self.logger.info(error_msg)
         return None
 
-    def run_rsh_cmd(self, namespace: str, pod: str, command: SafeCmdString, timeout: int = 120) -> tuple:
+    def run_rsh_cmd(self, namespace: str | None, pod: str | None, command: SafeCmdString, timeout: int = 120) -> tuple:
         """
         Run command in a pod using oc rsh.
 
@@ -488,8 +562,21 @@ class OcApiUtils:
             Tuple of (return_code, stdout, stderr)
 
         Raises:
+            UnExpectedSystemOutput: If namespace or pod is None
             TypeError: If command is not a SafeCmdString instance
         """
+        if not namespace:
+            raise UnExpectedSystemOutput(
+                ip=self.operator.get_host_ip(), cmd=str(command), output="", message="Namespace not provided"
+            )
+        if not pod:
+            raise UnExpectedSystemOutput(
+                ip=self.operator.get_host_ip(),
+                cmd=str(command),
+                output="",
+                message=f"Pod not found in namespace {namespace}",
+            )
+
         # Enforce SafeCmdString usage to prevent shell injection
         if not isinstance(command, SafeCmdString):
             raise TypeError(
@@ -509,12 +596,16 @@ class OcApiUtils:
                         cmd_args=[pod, "bash", "-c", cmd_str],
                         auto_raise=False,
                     )
-            return result.status(), result.out(), result.err()
+            rc, out, err = result.status(), result.out(), result.err()
+            self.operator._note_resource_limit(cmd_str, rc, err)
+            return rc, out, err
 
         except Exception as e:
             # Return error without raising exception
             error_msg = f"Failed to rsh into pod {namespace}/{pod}: {str(e)}"
             self.logger.error(error_msg)
+            if is_resource_limit_exception(e):
+                self.operator._mark_resource_limit(cmd_str, error_msg)
             return 1, "", error_msg
 
     def _validate_args_safe(self, args: list) -> bool:
@@ -629,6 +720,7 @@ class OcApiUtils:
             rc = result.status()
             out = result.out()
             err = result.err()
+            self.operator._note_resource_limit(cmd_str, rc, err)
 
             # Print command output in debug mode
             self._debug_log(f"Command returned code: rc={rc}")
@@ -762,6 +854,11 @@ class OcApiUtils:
             "all_containers_ready": phase == "Running" and all_ready,
             "status_message": status_message,
         }
+
+    def is_any_pod_ready(self, namespace: str, labels: dict) -> bool:
+        """Return True if at least one pod matching labels is Running with all containers ready."""
+        pods = self.get_pods(namespace=namespace, labels=labels)
+        return any((s := self.get_pod_status(pod)) is not None and s["all_containers_ready"] for pod in pods)
 
     def get_operator_subscriptions(self, namespace: Optional[str] = None) -> dict:
         """Fetch operator Subscription resources from the cluster.

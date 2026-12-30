@@ -24,6 +24,27 @@ class EtcdRule(OrchestratorRule):
 
     objective_hosts = [Objectives.ORCHESTRATOR]
 
+    def is_prerequisite_fulfilled(self) -> PrerequisiteResult:
+        """
+        Check if cluster has control plane nodes with etcd.
+
+        HyperShift and worker-only clusters have no control plane nodes in data plane,
+        so etcd runs outside the data plane cluster and is not accessible.
+
+        Returns:
+            PrerequisiteResult.not_met if no control plane nodes found,
+            PrerequisiteResult.met otherwise
+        """
+        has_control_plane = any(
+            "control-plane" in executor.node_labels or "master" in executor.node_labels
+            for executor in self._node_executors.values()
+        )
+
+        if not has_control_plane:
+            return PrerequisiteResult.not_met("Cluster has no control plane nodes - etcd checks not applicable")
+
+        return PrerequisiteResult.met()
+
     def _get_etcd_pod_name(self):
         """
         Get name of a running etcd pod using inherited _get_pod_name method.
@@ -173,9 +194,13 @@ class EtcdMemberCountCheck(EtcdRule):
         Check if this rule is applicable.
 
         Returns:
-            PrerequisiteResult.not_met if cluster is SNO (single node),
+            PrerequisiteResult.not_met if cluster is SNO (single node) or has no control plane,
             PrerequisiteResult.met otherwise
         """
+        parent_result = super().is_prerequisite_fulfilled()
+        if not parent_result.fulfilled:
+            return parent_result
+
         nodes = self.oc_api.get_all_nodes()
         node_count = len(nodes)
 
@@ -267,7 +292,7 @@ class EtcdLeaderCheck(EtcdRule):
 
 class EtcdEndpointHealthCheck(EtcdRule):
     """
-    Check etcd endpoint health via /health endpoint.
+    Check etcd endpoint health using etcdctl.
 
     Ported from HealthChecks EtcdEndpointHealthValidator.
     Verifies all etcd endpoints are healthy.
@@ -275,60 +300,46 @@ class EtcdEndpointHealthCheck(EtcdRule):
 
     objective_hosts = [Objectives.ORCHESTRATOR]
     unique_name = "etcd_health_check"
-    title = "Check etcd health with curl :2379/health"
+    title = "Check etcd endpoint health"
 
     def run_rule(self):
         """
-        Check etcd endpoint health.
+        Check etcd endpoint health using etcdctl.
 
         Returns:
             RuleResult: Passed if all endpoints healthy, failed otherwise
         """
-        # Get member list to find all endpoints
-        rc, out, err = self._run_etcdctl_cmd(SafeCmdString("etcdctl member list -w=json"))
+        # Use etcdctl endpoint health to check all cluster endpoints
+        rc, out, err = self._run_etcdctl_cmd(SafeCmdString("etcdctl endpoint health --cluster -w=json"))
 
-        try:
-            members_data = json.loads(out)
-            members = members_data.get("members", [])
-        except (json.JSONDecodeError, KeyError) as e:
-            raise UnExpectedSystemOutput(
-                ip=self.get_host_ip(),
-                cmd="etcdctl member list -w=json",
-                output=out,
-                message=f"Failed to parse etcd member list: {e}",
+        if rc != 0:
+            return RuleResult.failed(
+                f"Failed to check etcd endpoint health (rc={rc})\nError: {err}",
             )
 
-        # Collect all endpoints
-        endpoints = []
-        for member in members:
-            endpoints.extend(member.get("clientURLs", []))
+        try:
+            health_data = json.loads(out)
+        except json.JSONDecodeError as e:
+            raise UnExpectedSystemOutput(
+                ip=self.get_host_ip(),
+                cmd="etcdctl endpoint health --cluster -w=json",
+                output=out,
+                message=f"Failed to parse etcd health check JSON: {e}",
+            )
 
-        if not endpoints:
-            return RuleResult.failed("No etcd endpoints found")
-
-        # Check health of each endpoint
+        # Check for unhealthy endpoints
         unhealthy_endpoints = []
         health_details = []
-        pod_name = self._get_etcd_pod_name()  # Get once and reuse for all curl calls
 
-        for endpoint in endpoints:
-            rc, health_out, health_err = self._run_curl_in_pod(f"{endpoint}/health", pod_name)
+        for endpoint_health in health_data:
+            endpoint = endpoint_health.get("endpoint", "unknown")
+            is_healthy = endpoint_health.get("health", False)
+            took = endpoint_health.get("took", "N/A")
 
-            if rc != 0:
+            health_details.append(f"{endpoint}: healthy={is_healthy}, took={took}")
+
+            if not is_healthy:
                 unhealthy_endpoints.append(endpoint)
-                health_details.append(f"{endpoint}: Failed to connect (rc={rc})")
-                continue
-
-            try:
-                health_data = json.loads(health_out)
-                is_healthy = health_data.get("health") == "true" or health_data.get("health") is True
-                health_details.append(f"{endpoint}: {health_out.strip()}")
-
-                if not is_healthy:
-                    unhealthy_endpoints.append(endpoint)
-            except json.JSONDecodeError:
-                unhealthy_endpoints.append(endpoint)
-                health_details.append(f"{endpoint}: Invalid JSON response - {health_out}")
 
         if unhealthy_endpoints:
             details = "\n".join(health_details)
@@ -403,7 +414,7 @@ class EtcdWalFsyncPerformanceCheck(EtcdRule):
 
     Ported from HealthChecks EtcdWalFsyncdurationCheck.
     Monitors Write-Ahead Log fsync performance from metrics.
-    Warns if more than 1% of fsync operations exceed 8ms threshold.
+    Warns if more than 1% of fsync operations exceed the threshold.
     """
 
     objective_hosts = [Objectives.ORCHESTRATOR]
@@ -453,7 +464,7 @@ class EtcdWalFsyncPerformanceCheck(EtcdRule):
                 continue  # Skip endpoints that fail to return metrics
 
             # Verify required histogram values are present
-            if not all(k in metrics_out for k in ("Inf", "0.008", "etcd_disk_wal_fsync_duration_seconds_count")):
+            if not all(k in metrics_out for k in ("Inf", "0.01", "etcd_disk_wal_fsync_duration_seconds_count")):
                 raise UnExpectedSystemOutput(
                     ip=endpoint,
                     cmd=f"curl {endpoint}/metrics",
@@ -471,12 +482,12 @@ class EtcdWalFsyncPerformanceCheck(EtcdRule):
                 if len(parts) >= 2:
                     if 'le="+Inf"' in line:
                         infinity_value = float(parts[-1])
-                    elif 'le="0.008"' in line:
+                    elif 'le="0.01"' in line:
                         check_value = float(parts[-1])
                     elif "etcd_disk_wal_fsync_duration_seconds_count" in line:
                         total_value = float(parts[-1])
 
-            # Calculate percentage of slow operations (> 8ms)
+            # Calculate percentage of slow operations (> 10ms)
             if total_value > 0:
                 slow_percent = ((infinity_value - check_value) / total_value) * 100
 
@@ -485,7 +496,7 @@ class EtcdWalFsyncPerformanceCheck(EtcdRule):
 
         if slow_endpoints:
             details = "\n".join(
-                [f"  - {ep}: {pct:.2f}% of fsync operations exceed 8ms threshold" for ep, pct in slow_endpoints]
+                [f"  - {ep}: {pct:.2f}% of fsync operations exceed 10ms threshold" for ep, pct in slow_endpoints]
             )
             return RuleResult.warning(
                 f"Etcd WAL fsync performance is slow on {len(slow_endpoints)} endpoint(s):\n{details}",

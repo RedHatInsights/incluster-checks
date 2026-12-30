@@ -6,6 +6,8 @@ Provides threading support for running rules across multiple hosts concurrently.
 """
 
 import logging
+import queue
+import sys
 import threading
 import time
 import traceback
@@ -13,6 +15,7 @@ from typing import Any, Callable, Dict, List
 
 from in_cluster_checks import global_config
 from in_cluster_checks.core.exceptions import UnExpectedSystemOutput
+from in_cluster_checks.core.process_limits import is_resource_limit_error, is_resource_limit_exception
 from in_cluster_checks.core.rule_result import RuleResult
 from in_cluster_checks.utils.enums import Objectives, Status
 
@@ -23,6 +26,119 @@ class ParallelRunner:
 
     Provides threading support to run operations concurrently across multiple hosts.
     """
+
+    @staticmethod
+    def run_bounded(
+        instances: List[Any],
+        target_func: Callable,
+        *args,
+        interrupt_wait_timeout: float | None = None,
+        fallback_in_current_thread: bool = False,
+        **kwargs,
+    ):
+        """
+        Run target_func for each instance using at most global_config.max_workers daemon threads.
+
+        All instances go into a queue first, then up to max_workers worker threads take
+        instances from it until it is empty. Every call has its own queue and workers, so
+        nested calls (a rule thread that runs data collectors) never wait on each other.
+
+        If a worker thread cannot be started (for example the host or container limits
+        processes/threads), the call continues with the workers already started. If not even
+        one worker can be started, it re-raises the error from Thread.start(), or with
+        fallback_in_current_thread=True (used for cleanup) runs all instances one by one in the
+        calling thread.
+
+        Args:
+            instances: List of instances to process
+            target_func: Function to call for each instance
+            *args: Additional positional arguments to pass to target_func
+            interrupt_wait_timeout: If set, when interrupted (e.g. Ctrl+C), take no new instances and
+                wait up to this many seconds in total for the ones already running before re-raising.
+                If None, re-raise right away.
+            fallback_in_current_thread: If True, run the instances in the calling thread when no
+                worker thread can be started, instead of raising
+            **kwargs: Additional keyword arguments to pass to target_func
+
+        Raises:
+            ValueError: If global_config.max_workers is less than 1.
+        """
+        logger = logging.getLogger(__name__)
+        global_config.validate_max_workers(global_config.max_workers)
+        if not instances:
+            return
+
+        work: queue.SimpleQueue = queue.SimpleQueue()
+        for instance in instances:
+            work.put(instance)
+        # Set on interrupt: workers take no new instances
+        stop = threading.Event()
+        # One event per worker, set when the worker exits. Waiting on these instead of
+        # Thread.join(): on Python 3.12, a join() interrupted by Ctrl+C marks the thread as
+        # finished, so a second join() returns while the thread is still running.
+        finished: List[threading.Event] = []
+        # One event per worker, set when its thread begins running. On interrupt, a worker whose
+        # event is not set yet has taken no item and never will (it checks stop after setting it),
+        # or its thread was never created (Ctrl+C inside start()), so it is not awaited.
+        started: List[threading.Event] = []
+
+        def worker(began: threading.Event, done: threading.Event):
+            try:
+                began.set()
+                while not stop.is_set():
+                    try:
+                        instance = work.get_nowait()
+                    except queue.Empty:
+                        return
+                    try:
+                        target_func(instance, *args, **kwargs)
+                    except KeyboardInterrupt:
+                        raise  # only in the calling thread (fallback): let Ctrl+C stop it
+                    except BaseException:
+                        # Report it like an uncaught exception in a plain thread (as before; SystemExit
+                        # is ignored there too), but keep the worker going so the remaining items run
+                        threading.excepthook(threading.ExceptHookArgs((*sys.exc_info(), threading.current_thread())))
+            finally:
+                done.set()
+
+        try:
+            for _ in range(min(global_config.max_workers, len(instances))):
+                began, done = threading.Event(), threading.Event()
+                # Track the worker before start(): Ctrl+C can interrupt start() after the thread is running
+                started.append(began)
+                finished.append(done)
+                try:
+                    threading.Thread(
+                        target=worker,
+                        args=(began, done),
+                        name=f"{getattr(target_func, '__name__', 'item')}-worker",
+                        daemon=True,
+                    ).start()
+                except Exception as e:
+                    started.pop()
+                    finished.pop()
+                    logger.warning(f"Could not start a new thread ({e}); continuing with {len(finished)} thread(s).")
+                    if not finished and not fallback_in_current_thread:
+                        raise
+                    break
+
+            if not finished:
+                # Cleanup only: run every instance in this thread
+                worker(threading.Event(), threading.Event())
+            for done in finished:
+                done.wait()
+        except BaseException:
+            stop.set()
+            unfinished = [done for began, done in zip(started, finished) if began.is_set() and not done.is_set()]
+            if interrupt_wait_timeout is not None and unfinished:
+                # One shared deadline for all running items, in case an item hangs longer than its own timeouts
+                logger.warning(f"Interrupted; waiting for {len(unfinished)} running item(s) to finish")
+                deadline = time.monotonic() + interrupt_wait_timeout
+                for done in unfinished:
+                    if not done.wait(max(0.0, deadline - time.monotonic())):
+                        logger.warning("Stopped waiting for running items: wait time limit reached")
+                        break
+            raise
 
     @staticmethod
     def run_in_parallel(instances: List[Any], target_func: Callable, *args, **kwargs):
@@ -41,22 +157,7 @@ class ParallelRunner:
             logger.debug("No instances to run")
             return
 
-        thread_list = []
-
-        # Create a thread for each instance
-        for instance in instances:
-            if kwargs:
-                thread = threading.Thread(target=target_func, args=(instance,) + args, kwargs=kwargs)
-            else:
-                thread = threading.Thread(target=target_func, args=(instance,) + args)
-
-            thread.daemon = True
-            thread_list.append(thread)
-            thread.start()
-
-        # Wait for all threads to complete
-        for thread in thread_list:
-            thread.join()
+        ParallelRunner.run_bounded(instances, target_func, *args, **kwargs)
 
         logger.debug(f"Completed parallel execution of {len(instances)} instances")
 
@@ -88,6 +189,7 @@ class ParallelRunner:
                 with lock:
                     results_dict[host_name] = {
                         "data": data,
+                        "resource_limit_error": ParallelRunner.has_resource_limit_error(collector),
                         "bash_cmd_lines": collector.get_bash_cmd_lines(),
                         "rule_log": collector.get_rule_log(),
                         "exception": None,
@@ -100,6 +202,8 @@ class ParallelRunner:
                         "bash_cmd_lines": collector.get_bash_cmd_lines(),
                         "rule_log": collector.get_rule_log(),
                         "exception": collector.format_exception_for_logging(e),
+                        "resource_limit_error": ParallelRunner.has_resource_limit_error(collector)
+                        or is_resource_limit_exception(e),
                     }
 
         # Run collectors in parallel
@@ -166,21 +270,7 @@ class ParallelRunner:
             *args: Additional positional arguments
             **kwargs: Additional keyword arguments
         """
-        thread_list = []
-
-        for operator_instance in operator_list:
-            if kwargs:
-                thread = threading.Thread(target=target, args=(operator_instance,) + args, kwargs=kwargs)
-            else:
-                thread = threading.Thread(target=target, args=(operator_instance,) + args)
-
-            thread.daemon = True
-            thread_list.append(thread)
-            thread.start()
-
-        # Wait for all threads to complete
-        for thread in thread_list:
-            thread.join()
+        ParallelRunner.run_bounded(operator_list, target, *args, **kwargs)
 
     @staticmethod
     def format_exception_for_json(e: Exception, full_trace: str) -> str:
@@ -246,6 +336,11 @@ class ParallelRunner:
         return exception
 
     @staticmethod
+    def has_resource_limit_error(operation) -> bool:
+        """Return True if the rule or data collector (or a data collector of the rule) hit the process/thread limit."""
+        return getattr(operation, "resource_limit_error", False) is True
+
+    @staticmethod
     def print_exception(e: Exception, printer, hosted_rule_instance, in_maintenance: bool, is_clean_cmd_info: bool):
         """
         Classify and print exception following HC's pattern.
@@ -267,6 +362,11 @@ class ParallelRunner:
         # Format exception for better readability in JSON
         formatted_exception = ParallelRunner.format_exception_for_json(e, raw_trace)
 
+        # Decided before get_exception_str(), which may replace the trace with a placeholder
+        resource_limit_error = is_resource_limit_error(formatted_exception) or ParallelRunner.has_resource_limit_error(
+            hosted_rule_instance
+        )
+
         # Apply secret filtering if needed
         full_trace = ParallelRunner.get_exception_str(formatted_exception, is_clean_cmd_info)
 
@@ -285,6 +385,7 @@ class ParallelRunner:
                 exception=full_trace,
                 documentation_link=hosted_rule_instance.get_documentation_link(),
                 node_labels=hosted_rule_instance.get_node_labels(),
+                resource_limit_error=resource_limit_error,
             )
         else:
             # Generic exception - skip status
@@ -302,6 +403,7 @@ class ParallelRunner:
                 describe_msg="Unexpected error (details in the .json file)",
                 documentation_link=hosted_rule_instance.get_documentation_link(),
                 node_labels=hosted_rule_instance.get_node_labels(),
+                resource_limit_error=resource_limit_error,
             )
 
     @staticmethod
@@ -348,6 +450,7 @@ class ParallelRunner:
                     documentation_link=hosted_rule_instance.get_documentation_link(),
                     node_labels=hosted_rule_instance.get_node_labels(),
                     links=hosted_rule_instance.__class__.get_links(),
+                    resource_limit_error=ParallelRunner.has_resource_limit_error(hosted_rule_instance),
                 )
                 return
 
@@ -396,4 +499,5 @@ class ParallelRunner:
                 table_data=result.table_data,  # Add table data
                 extra=result.extra,  # Add custom fields
                 links=hosted_rule_instance.__class__.get_links(),
+                resource_limit_error=ParallelRunner.has_resource_limit_error(hosted_rule_instance),
             )

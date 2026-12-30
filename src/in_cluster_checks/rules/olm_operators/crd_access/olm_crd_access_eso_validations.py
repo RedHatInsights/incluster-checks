@@ -38,6 +38,7 @@ class EsoCrdAccessCheck(OlmCrdAccessRule):
     unique_name = "eso_olm_cve_crd_access_check"
     title = "Check External Secrets operator for SecretStores denied after the fix"
 
+    supported_profiles = {"verify-olm-upgrade-status"}
     operator_package_name = "openshift-external-secrets-operator"
 
     SECRET_STORE_CRD = "secretstores.external-secrets.io"

@@ -30,9 +30,17 @@ def test_olm_operators_domain_name():
     assert OlmOperatorsValidationDomain().domain_name() == "olm_operators"
 
 
-def test_olm_operators_domain_rules_disabled():
-    """The domain currently registers no rules, so none of them run."""
-    assert OlmOperatorsValidationDomain().get_rule_classes() == []
+def test_olm_operators_domain_registers_all_rules():
+    """The domain registers every CRD access rule."""
+    assert sorted(OlmOperatorsValidationDomain().get_rule_classes(), key=lambda r: r.__name__) == sorted(
+        ALL_RULES, key=lambda r: r.__name__
+    )
+
+
+@pytest.mark.parametrize("rule_class", ALL_RULES)
+def test_olm_operators_rules_use_olm_upgrade_profile(rule_class):
+    """CRD access rules run only under the verify-olm-upgrade-status profile."""
+    assert rule_class.supported_profiles == {"verify-olm-upgrade-status"}
 
 
 def test_operators_data_matches_rules():

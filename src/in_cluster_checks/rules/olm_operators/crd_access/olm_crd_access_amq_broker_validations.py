@@ -43,6 +43,7 @@ class AmqBrokerCrdAccessCheck(OlmCrdAccessRule):
     unique_name = "amq_broker_olm_cve_crd_access_check"
     title = "Check AMQ Broker operator for blocked reconciliation and stalled drains after the fix"
 
+    supported_profiles = {"verify-olm-upgrade-status"}
     operator_package_name = "amq-broker-rhel9"
 
     BROKER_CRD = "activemqartemises.broker.amq.io"

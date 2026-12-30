@@ -45,6 +45,7 @@ class AapCrdAccessCheck(OlmCrdAccessRule):
     unique_name = "aap_olm_cve_crd_access_check"
     title = "Check AAP operator for backup and restore failures after the fix"
 
+    supported_profiles = {"verify-olm-upgrade-status"}
     operator_package_name = "ansible-automation-platform-operator"
 
     BACKUP_RESTORE_SUFFIXES = ("backups", "restores")

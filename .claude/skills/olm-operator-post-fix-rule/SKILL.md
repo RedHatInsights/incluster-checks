@@ -46,11 +46,16 @@ what can be done **through the operator's CRs**, usually in one of three ways (a
 
 ### When to create a rule for an operator
 
-Create a rule for an operator **only if both conditions hold**. If either fails, do not create a rule.
+Create a rule for an operator **only if all three conditions hold**. If any fails, do not create a rule.
 
 1. Its ccx entry has a **`troubleshooting_kcs`**. Only that field counts. The old `kcs` field is ignored (the ccx
    rule ignores it too); `sync_report.py` shows a package that has only `kcs` as `LEGACY_KCS` for a human to check.
 2. The KCS gives a **concrete error or object** a rule can find (Step 3). Never invent a pattern.
+3. The rule can run **the exact commands** of the KCS **Diagnostic Steps** for every step that confirms the problem,
+   and each of them is **safe** to run (read-only, no heavy load on the cluster; see "Run the Diagnostic Steps
+   commands as written" in Step 3). Equivalent logic, a different command or a narrowed version of the command does
+   not count. If any confirming step can't be run as written, do not create the rule; report the operator and why in
+   the final summary (Step 6).
 
 Do not decide from the KCS title or the table above that an operator "is not a CRD access change". The table lists
 the usual shapes, not a limit: take whatever symptom the Issue and Diagnostic Steps describe, and write a rule only
@@ -177,17 +182,12 @@ Other endpoints don't work: `api.access.redhat.com/rs/solutions/<id>` returns HT
 ## Step 3: extract the symptoms (Diagnostic Steps first)
 
 Read `~/.cache/incluster-checks/kcs/<troubleshooting-id>.md`. **Diagnostic Steps** is the main source: it gives the
-commands support uses to confirm the problem, which is what the rule automates. Use **Issue** for the exact error
+commands support uses to confirm the problem, and the rule runs **those commands**. Use **Issue** for the exact error
 text and the list of symptoms. Write down:
 
-1. **Where the symptom shows up**, cheapest and most reliable first:
-   - A status field on the operator CR. Check the real CR (`oc get <cr> -o json`) and the KCS to find which one
-     carries the symptom.
-   - Kubernetes Events (`oc get events -A -o json`), if the article quotes event messages.
-   - Operator pod logs (`oc logs`), only when the article quotes a log line and nothing in status carries it.
-     Always pass `--since=86400s` (last 24 hours) and `--limit-bytes=10485760` (10 MiB) to `oc logs`, never
-     `--tail=-1`; logs are the most expensive and the least stable source.
-   - Leftover or unexpected objects the article lists (e.g. pods stuck in a failed or terminating state).
+1. **The Diagnostic Steps commands**, in order, exactly as written (command, arguments, output format, any `| grep`
+   stage), and for each one what output means "affected". The symptom is looked for where these commands show it:
+   don't move it to another source (for example reading a CR status instead of the `oc logs` the KCS runs).
 2. **A short, stable fragment** of the message to match (a regular expression), not the whole sentence.
    Placeholders such as `[istio-system]` or `<broker>-ss-1` become `.*`.
 3. **The CRDs involved**: which operator CRs the symptom lives on (full `plural.group` names).
@@ -199,21 +199,31 @@ text and the list of symptoms. Write down:
 5. **What the fix changed** (what access through the CRs is now refused or ignored), in one sentence. It goes into
    the failure message.
 
-### Cover every Diagnostic Step command, unless there is a reason not to
+### Run the Diagnostic Steps commands as written
 
-List each command of the KCS **Diagnostic Steps** and automate it. Skip a command only for one of these reasons, and
-write the reason down (it goes into the rule docstring, see Step 4):
+The rule runs **each command of the KCS Diagnostic Steps exactly as written**: the same command, arguments, output
+format and `| grep` pattern, and decides "affected" from that output the way the KCS does. Don't replace a command
+with equivalent logic, a different command or a different data source, and don't add or remove flags (no added
+`--since`, `--limit-bytes`, label or field selectors, no `-o json` in place of `oc describe`). The only thing filled
+in is a placeholder (`<namespace>`, `<pod>`, `<cr-name>`), with values read from the cluster.
 
-| Reason to skip | Examples |
+**The rule must never harm the cluster.** Do not create the rule if any command that confirms the problem is:
+
+| Not run as written because it is | Examples |
 |---|---|
-| **Heavy**: full log or audit-log scans, or listing big resource sets cluster-wide with no way to narrow them | audit logs, `oc logs` of a busy component over its whole history |
-| **Needs input we don't have, or changes the cluster**: a user to impersonate, a tenant account, server-side dry-run requests | `oc auth can-i --list --as=<user>`, dry-run admission tests |
-| **A log whose message is already read directly**: the same text is in CR status, Events or an object the rule reads, so the log adds cost and rotation but no new finding | `oc logs deployment/<operator> \| grep "<message>"` when the CR status carries `<message>` |
-| **Same data in another form** | `oc describe <cr>` when the rule reads `.status` from `-o json` |
+| **Unsafe (writes or side effects)** | create, patch, delete, scale, restart, `oc exec`/`oc rsh` into workloads, `--dry-run=server` (it still runs admission webhooks) |
+| **Heavy** | `oc logs` with no `--since`/`--limit-bytes` bound, `--tail=-1`, audit-log scans, cluster-wide lists of big resource sets (`oc get <kind> -A` on pods, secrets, events, ...) with no narrowing |
+| **Needs input the rule doesn't have** | a user or service account to impersonate (`oc auth can-i --as=<user>`), a tenant account, a file the KCS asks you to prepare |
 
-An `oc logs` step **is** automated when the log is the only place the symptom shows up (always with `--since=86400s` and
-`--limit-bytes=10485760`). Commands that only read configuration the KCS tells you to look at (an operator environment variable, the
-console plugin objects) are cheap: automate them, and show the value in the finding when it explains it.
+In each case **don't create the rule and don't ship a weaker rule** that drops or replaces the step. Report it in the
+final summary (Step 6): the operator, the KCS id, the command (short, no copied paragraphs) and why it can't be run
+as written (which row above, and what makes it unsafe or heavy).
+
+Commands that only read configuration the KCS tells you to look at (an operator environment variable, the console
+plugin objects) are cheap: run them as written, and show the value in the finding when it explains it.
+
+Steps that don't decide whether the problem is present (for example "check which version is installed", which the
+prerequisite already does) need no separate check.
 
 **Don't add checks the KCS doesn't suggest.** Every check in the rule must trace to a Diagnostic Step, or to the
 Issue/Resolution text when Diagnostic Steps has no concrete message or object. Extra checks that seem useful (for
@@ -226,9 +236,9 @@ only for CRs with a certain configuration ("only when X is enabled"), read that 
 objects the KCS says are unaffected.
 
 If an error is raised only at admission time (HTTP 403 when creating a CR), the rejected object is never stored, so
-a rule can't find it. Check what the Diagnostic Steps check on existing objects instead: for example CRs outside the
-namespace the fixed operator accepts, or stored objects that the new admission policy would deny on their next
-update.
+a rule can't find it. If any Diagnostic Step confirms it by creating a CR or a server-side dry run, there is no rule
+(unsafe, see the table above), even when the other Diagnostic Steps are read-only commands on existing objects: don't
+ship a rule that runs only the read-only steps.
 
 If no article gives a concrete message or object, there is no rule for this operator.
 
@@ -265,8 +275,8 @@ the base.
 
 What a rule sets or overrides:
 
-- Class attributes: `operator_package_name`, `error_patterns`, `symptom_header`, `fix_summary` (plus its own CRDs,
-  kinds, labels).
+- Class attributes: `supported_profiles = {"verify-olm-upgrade-status"}` (required on every rule of this family),
+  `operator_package_name`, `error_patterns`, `symptom_header`, `fix_summary` (plus its own CRDs, kinds, labels).
 - `summarize_message(message)` to shorten the text shown per finding (the default returns the operator's message
   unchanged).
 - `find_status_symptoms(resources)` when a status symptom needs extra filtering: it receives the full CR objects,
@@ -291,26 +301,28 @@ Rules whose symptom is not a status message (drain pods, leftover objects, admis
 - One file per operator: `src/in_cluster_checks/rules/olm_operators/crd_access/olm_crd_access_<operator>_validations.py`.
 - Class `<Operator>CrdAccessCheck`, `unique_name = "<operator>_olm_cve_crd_access_check"`, `title` like "Check
   Kiali operator for CR reconciliation failures after the fix".
-- The class sets only `operator_package_name` (a plain string literal; `sync_report.py` reads it from the source)
-  plus its rule-specific attributes (CRDs, kinds, labels, `error_patterns`, `symptom_header`, `fix_summary`) and logic.
+- The class sets only `supported_profiles = {"verify-olm-upgrade-status"}` and `operator_package_name` (a plain
+  string literal; `sync_report.py` reads it from the source) plus its rule-specific attributes (CRDs, kinds, labels,
+  `error_patterns`, `symptom_header`, `fix_summary`) and logic.
 
-### Rule docstring: what is checked and what is not (required)
+### Rule docstring: the Diagnostic Steps it runs (required)
 
 The class docstring has two parts:
 
 1. What the rule checks and when it fails or warns (as in the existing rules).
-2. A **`Diagnostic Steps of the KCS that are not automated:`** list with one entry per skipped step from Step 3: the command or check, then why it is not done (heavy, needs input or writes, same message read directly, same data in
-   another form). Leave the list out only when every Diagnostic Step is automated.
+2. A **`Diagnostic Steps of the KCS run by this rule:`** list with each command exactly as the rule runs it
+   (placeholders kept as in the KCS) and what output makes the rule fail or warn.
 
 ```python
-    Diagnostic Steps of the KCS that are not automated:
-        - ``oc logs deployment/<operator> | grep "<message>"``: the operator log carries the same message as the CR
-          status, which the rule reads directly; logs rotate and cost more to read.
-        - ``oc describe <cr>``: prints the same ``.status.conditions`` that the rule reads from ``-o json``.
+    Diagnostic Steps of the KCS run by this rule:
+        - ``oc describe <kind> <cr-name> -n <namespace> | grep "<message>"``: any matching line fails the rule.
+        - ``oc get <kind> -A -o json``: a CR whose ``.status.conditions`` message matches ``<pattern>`` fails the rule.
 ```
 
-On a rerun (`KCS_CHANGED` / `KCS_UPDATED`), re-check this list against the new article: a step that was skipped may
-now be the only source of the symptom, and a new step may need automating.
+On a rerun (`KCS_CHANGED` / `KCS_UPDATED`), compare this list with the new article's Diagnostic Steps command by
+command and update the rule to run the new commands as written. If a new or changed confirming command can't be run
+as written (Step 3), the rule no longer qualifies: don't keep a partial rule; report it in Step 6 and ask the user
+whether to remove it.
 
 ### Operator metadata: `crd_access_operators.json` (required)
 
@@ -380,3 +392,8 @@ version written differently would not match the CSV version string, the rule wou
 
 Also list every operator whose ccx entry has **more than one** `troubleshooting_kcs` and was therefore skipped: operator
 and the ids, so the articles can be reviewed.
+
+Separately from the ccx questions, list every operator for which no rule was created (or an existing rule no longer
+qualifies) because a Diagnostic Steps command can't be run as written (Step 3): operator, KCS id, the command (short,
+no copied paragraphs), the reason (unsafe, heavy or needs input) and what exactly makes it so (for example "`oc logs`
+with no `--since` bound on the operator pod", "creates a test CR").

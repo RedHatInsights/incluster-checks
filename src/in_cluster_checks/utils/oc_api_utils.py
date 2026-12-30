@@ -22,6 +22,10 @@ Usage:
 
 import json
 import logging
+import re
+import subprocess
+import tempfile
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
@@ -32,6 +36,18 @@ from in_cluster_checks.core.exceptions import UnExpectedSystemOutput
 from in_cluster_checks.core.process_limits import is_resource_limit_exception
 from in_cluster_checks.utils.parsing_utils import parse_json
 from in_cluster_checks.utils.safe_cmd_string import SafeCmdString
+
+# grep flags run_oc_command accepts: they change which lines match, not the output format,
+# so stdout is always the selected lines and grep's exit codes keep their meaning
+GREP_ALLOWED_FLAGS = {
+    "i",  # ignore case
+    "v",  # select non-matching lines
+    "w",  # match whole words
+    "x",  # match whole lines
+}
+
+# oc prints this to stderr when a pod has several containers and none was chosen with -c; it is not an error
+OC_STDERR_NOTICE = re.compile(r'Defaulted container ".*" out of: ')
 
 
 class OcApiUtils:
@@ -607,50 +623,182 @@ class OcApiUtils:
                 self.operator._mark_resource_limit(cmd_str, error_msg)
             return 1, "", error_msg
 
-    def run_oc_command(self, command: str, args: list, timeout: int = 120, raise_on_error: bool = True) -> tuple:
+    def run_oc_command(
+        self,
+        command: str,
+        args: list,
+        timeout: int = 120,
+        raise_on_error: bool = True,
+        grep: str | None = None,
+    ) -> tuple:
         """
-        Run oc command using openshift_client library.
+        Run oc command using openshift_client library, or piped into grep when grep is given.
 
         Args:
             command: oc command (e.g., "get", "adm")
             args: List of command arguments (e.g., ["pods", "--all-namespaces"])
             timeout: Timeout in seconds (default: 120)
             raise_on_error: If True, raise UnExpectedSystemOutput on non-zero exit code (default: True)
+            grep: Extended regex (grep -E) to filter oc's stdout while it streams, so only matching lines
+                are returned. May start with grep flags from GREP_ALLOWED_FLAGS, e.g. "-i failed to list",
+                "-v Running" or "-iw error". No match returns an empty stdout, not an error.
 
         Returns:
-            Tuple of (return_code, stdout, stderr)
+            Tuple of (return_code, stdout, stderr). return_code and stderr are oc's; informational
+            notices such as "Defaulted container ..." are removed from stderr.
 
         Raises:
-            UnExpectedSystemOutput: If command fails and raise_on_error is True
+            UnExpectedSystemOutput: If command fails and raise_on_error is True; with grep also if
+                the command times out or grep itself fails
         """
         cmd_str = f"oc {command} {' '.join(args)}"
-        self.operator._add_cmd_to_log(cmd_str)
+        if grep is None:
+            self.operator._add_cmd_to_log(cmd_str)
+            self._debug_log(f"Executing command via oc.invoke: {cmd_str}")
+            with oc.timeout(timeout):
+                result = oc.invoke(command, args, auto_raise=False)
+                rc = result.status()
+                out = result.out()
+                err = result.err()
+        else:
+            grep_flags, pattern = self._parse_grep(grep)
+            cmd_str = f"{cmd_str} | grep {grep_flags} '{pattern}'"
+            self.operator._add_cmd_to_log(cmd_str)
+            self._debug_log(f"Executing command: {cmd_str}")
+            # -e keeps a pattern that starts with "-" from being read as a grep option
+            rc, out, err = self._run_oc_piped_to_grep(
+                ["oc", command, *args], ["grep", grep_flags, "-e", pattern], timeout, cmd_str
+            )
 
-        self._debug_log(f"Executing command via oc.invoke: {cmd_str}")
+        err = self._drop_oc_notices(err)
+        self.operator._note_resource_limit(cmd_str, rc, err)
 
-        with oc.timeout(timeout):
-            result = oc.invoke(command, args, auto_raise=False)
-            rc = result.status()
-            out = result.out()
-            err = result.err()
-            self.operator._note_resource_limit(cmd_str, rc, err)
+        self._debug_log(f"Command returned code: rc={rc}")
+        if out:
+            self._debug_log("Command output:", text=out)
+        if err:
+            self._debug_log("Command stderr:", text=err)
 
-            # Print command output in debug mode
-            self._debug_log(f"Command returned code: rc={rc}")
-            if out:
-                self._debug_log("Command output:", text=out)
-            if err:
-                self._debug_log("Command error:", text=err)
+        if rc != 0 and raise_on_error:
+            raise UnExpectedSystemOutput(
+                ip=self.operator.get_host_ip(),
+                cmd=cmd_str,
+                output=out + err,
+                message=f"Command exited with code {rc}",
+            )
 
-            if rc != 0 and raise_on_error:
-                raise UnExpectedSystemOutput(
-                    ip=self.operator.get_host_ip(),
-                    cmd=cmd_str,
-                    output=out + err,
-                    message=f"Command exited with code {rc}",
+        return rc, out, err
+
+    @staticmethod
+    def _drop_oc_notices(err: str) -> str:
+        """Remove oc's informational stderr lines (see OC_STDERR_NOTICE), keeping everything else."""
+        return "".join(line for line in err.splitlines(keepends=True) if not OC_STDERR_NOTICE.match(line))
+
+    @staticmethod
+    def _parse_grep(grep: str) -> tuple[str, str]:
+        """Split a run_oc_command grep value into (grep flags, pattern).
+
+        Leading space-separated tokens like "-v" or "-iv" are flags; the rest is the pattern.
+
+        Raises:
+            ValueError: If a flag is not in GREP_ALLOWED_FLAGS, or the pattern is empty or contains a NUL byte
+        """
+        if "\0" in grep:
+            # Popen would reject it only after oc has started
+            raise ValueError("grep pattern must not contain a NUL byte")
+        # -a: a NUL byte in oc's output must not make grep treat it as binary and hide the matching lines
+        flags = "Ea"
+        pattern = grep
+        while match := re.match(r"-([a-zA-Z]+) ", pattern):
+            unknown = sorted(set(match.group(1)) - GREP_ALLOWED_FLAGS)
+            if unknown:
+                raise ValueError(
+                    f"grep flag(s) {', '.join('-' + f for f in unknown)} not allowed; "
+                    f"allowed: {', '.join('-' + f for f in sorted(GREP_ALLOWED_FLAGS))}"
                 )
+            flags += "".join(f for f in match.group(1) if f not in flags)
+            pattern = pattern[match.end() :]
+        if not pattern:
+            raise ValueError("grep pattern must not be empty")
+        return f"-{flags}", pattern
 
-            return rc, out, err
+    def _popen(self, cmd: list[str], cmd_str: str, **kwargs: Any) -> subprocess.Popen:
+        """Start a process, marking the operator if it failed because a process could not be created."""
+        try:
+            return subprocess.Popen(cmd, **kwargs)
+        except OSError as e:
+            if is_resource_limit_exception(e):
+                self.operator._mark_resource_limit(cmd_str, str(e))
+            raise
+
+    def _run_oc_piped_to_grep(self, oc_cmd: list[str], grep_cmd: list[str], timeout: int, cmd_str: str) -> tuple:
+        """Run `oc ... | grep ...` without a shell, so only matching lines are ever read into memory.
+
+        Returns:
+            Tuple of (oc return_code, grep stdout, oc stderr)
+        """
+        deadline = time.monotonic() + timeout
+        # oc's stderr goes to a file, so a full stderr pipe can't block oc while only grep's stdout is read
+        with tempfile.TemporaryFile() as oc_stderr:
+            oc_proc = self._popen(oc_cmd, cmd_str, stdout=subprocess.PIPE, stderr=oc_stderr)
+            oc_stdout = oc_proc.stdout
+            assert oc_stdout is not None
+            try:
+                grep_proc = self._popen(
+                    grep_cmd,
+                    cmd_str,
+                    stdin=oc_stdout,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    errors="replace",
+                )
+            except BaseException:
+                oc_proc.kill()
+                oc_proc.wait()
+                raise
+            finally:
+                # Only grep may hold oc's stdout, so oc gets SIGPIPE if grep exits early
+                oc_stdout.close()
+
+            try:
+                out, grep_err = grep_proc.communicate(timeout=timeout)
+                # grep exits 0 on a match and 1 on none; anything else, including a signal, is a failure
+                grep_failed = grep_proc.returncode not in (0, 1)
+                if grep_failed:
+                    # oc may be a quiet `oc logs -f` that would otherwise run until the timeout
+                    oc_proc.kill()
+                    rc = oc_proc.wait()
+                else:
+                    rc = oc_proc.wait(timeout=max(deadline - time.monotonic(), 0))
+            except BaseException as e:
+                # Also on KeyboardInterrupt, so a quiet oc and grep are not left running
+                for proc in (oc_proc, grep_proc):
+                    proc.kill()
+                    proc.wait()
+                for pipe in (grep_proc.stdout, grep_proc.stderr):
+                    if pipe:
+                        pipe.close()
+                if isinstance(e, subprocess.TimeoutExpired):
+                    raise UnExpectedSystemOutput(
+                        ip=self.operator.get_host_ip(),
+                        cmd=cmd_str,
+                        output="",
+                        message=f"Command timed out after {timeout} seconds",
+                    ) from e
+                raise
+
+            oc_stderr.seek(0)
+            err = oc_stderr.read().decode(errors="replace")
+
+        if grep_failed:
+            raise UnExpectedSystemOutput(
+                ip=self.operator.get_host_ip(),
+                cmd=cmd_str,
+                output=grep_err + err,
+                message=f"grep exited with code {grep_proc.returncode}",
+            )
+        return rc, out, err
 
     def get_all_pods(self, all_namespaces: bool = True, namespace: str = None, timeout: int = 45) -> list:
         """

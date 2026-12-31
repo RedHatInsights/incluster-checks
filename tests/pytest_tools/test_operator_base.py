@@ -57,6 +57,7 @@ class ScenarioParams:
                 Example: {("openshift-ovn-kubernetes", "ovnkube-node-abc", "ovn-nbctl ls-list"): CmdOutput(...)}
             oc_cmd_output_dict: Map of {(command, tuple(args)): CmdOutput} for run_oc_command()
                 Example: {("get", ("pv", "-o", "json")): CmdOutput(...)}
+                With grep, add the pattern: {("logs", ("pod",), "-i error"): CmdOutput(...)}
             data_collector_dict: Map of {DataCollectorClass: expected_result}
             library_mocks_dict: Map of {module_path: Mock} for mocking library/module functions
                 Example: {"openshift_client.oc.selector": Mock(return_value=...)}
@@ -264,7 +265,9 @@ class OperatorTestBase:
         res = self.rsh_cmd_to_output_dict[key]
         return res.return_code, res.out, res.err
 
-    def _run_oc_command_side_effects(self, command: str, args: list, timeout: int = 120, raise_on_error: bool = True):
+    def _run_oc_command_side_effects(
+        self, command: str, args: list, timeout: int = 120, raise_on_error: bool = True, grep: str | None = None
+    ):
         """
         Mock side effect for run_oc_command().
 
@@ -273,6 +276,7 @@ class OperatorTestBase:
             args: List of command arguments (e.g., ["pv", "-o", "json"])
             timeout: Timeout (ignored in mock)
             raise_on_error: Raise exception on non-zero exit
+            grep: grep pattern; when given, the mock key is (command, tuple(args), grep)
 
         Returns:
             Tuple of (return_code, stdout, stderr)
@@ -281,7 +285,7 @@ class OperatorTestBase:
             UnExpectedSystemOutput: If raise_on_error=True and return_code != 0
         """
         _ = timeout  # Acknowledge parameter
-        key = (command, tuple(args))
+        key = (command, tuple(args)) if grep is None else (command, tuple(args), grep)
 
         assert key in self.oc_cmd_to_output_dict, (
             f"OC command {key} not mocked. "

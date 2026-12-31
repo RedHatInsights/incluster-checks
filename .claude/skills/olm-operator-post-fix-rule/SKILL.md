@@ -405,7 +405,11 @@ Shared logic goes **once** into `src/in_cluster_checks/rules/olm_operators/crd_a
 
 **Read `olm_crd_access_base.py` before writing a rule** and reuse its helpers (operator metadata, install and fixed
 version detection, CRD and CR listing, status-condition search, `build_result()`). The file is the source of truth.
-Before adding a helper to a rule, check the base; if two rules need the same logic, move it to the base.
+Before adding a helper to a rule, check the base class and
+all existing rules in the same domain for reusable logic.
+If two or more rules need the same logic, move it to the
+base class and update them to use it.
+
 
 Some existing rules predate the "run the Diagnostic Steps as written" policy (they read `-o json` instead of the KCS
 command, or list steps as "not automated"). Reuse their structure, not those shortcuts.

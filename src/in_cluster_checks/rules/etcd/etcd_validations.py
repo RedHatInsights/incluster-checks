@@ -6,6 +6,7 @@ These rules check etcd health, performance, and configuration on OpenShift.
 """
 
 import json
+import time
 
 from in_cluster_checks.core.exceptions import UnExpectedSystemOutput
 from in_cluster_checks.core.rule import OrchestratorRule, RuleResult
@@ -413,8 +414,15 @@ class EtcdWalFsyncPerformanceCheck(EtcdRule):
     Check etcd WAL fsync duration performance.
 
     Ported from HealthChecks EtcdWalFsyncdurationCheck.
-    Monitors Write-Ahead Log fsync performance from metrics.
-    Warns if more than 1% of fsync operations exceed the threshold.
+    Monitors Write-Ahead Log fsync performance by sampling metrics twice with a 30-second interval
+    to measure current performance (not cumulative history).
+
+    Status thresholds:
+    - FAILED: >5% of fsync operations exceed 10ms (critical performance issue)
+    - WARNING: 1-5% of fsync operations exceed 10ms (performance degradation)
+    - PASS: <1% of fsync operations exceed 10ms (healthy)
+
+    Requires minimum 50 fsync operations during sampling window for reliable measurement.
     """
 
     objective_hosts = [Objectives.ORCHESTRATOR]
@@ -423,7 +431,10 @@ class EtcdWalFsyncPerformanceCheck(EtcdRule):
 
     def run_rule(self):
         """
-        Check WAL fsync duration metrics.
+        Check WAL fsync duration metrics using 2-sample measurement.
+
+        Samples metrics twice with 30-second interval to measure current performance
+        instead of cumulative history since etcd restart.
 
         Returns:
             RuleResult: Warning if performance is slow, passed otherwise
@@ -450,13 +461,23 @@ class EtcdWalFsyncPerformanceCheck(EtcdRule):
         if not endpoints:
             return RuleResult.failed("No etcd endpoints found")
 
-        # Check performance metrics for each endpoint
-        slow_endpoints = []
+        # Minimum fsync operations required during sampling window for reliable measurement
+        MIN_FSYNC_THRESHOLD = 50
+
+        # Thresholds for status determination
+        WARNING_THRESHOLD = 1  # >1% = warning
+        CRITICAL_THRESHOLD = 5  # >5% = failed
+
+        # Check performance metrics for each endpoint using 2-sample approach
+        failed_endpoints = []
+        warning_endpoints = []
+        insufficient_data_endpoints = []
+        healthy_endpoints = []
         pod_name = self._get_etcd_pod_name()  # Get once and reuse for all curl calls
 
         for endpoint in endpoints:
-            # Get WAL fsync metrics
-            rc, metrics_out, err = self._run_curl_in_pod(
+            # SAMPLE 1: Get initial metrics
+            rc, metrics_out_1, err = self._run_curl_in_pod(
                 f"{endpoint}/metrics", pod_name, grep_pattern=SafeCmdString("etcd_disk_wal_fsync_duration_seconds")
             )
 
@@ -464,45 +485,121 @@ class EtcdWalFsyncPerformanceCheck(EtcdRule):
                 continue  # Skip endpoints that fail to return metrics
 
             # Verify required histogram values are present
-            if not all(k in metrics_out for k in ("Inf", "0.01", "etcd_disk_wal_fsync_duration_seconds_count")):
+            if not all(k in metrics_out_1 for k in ("Inf", "0.01", "etcd_disk_wal_fsync_duration_seconds_count")):
                 raise UnExpectedSystemOutput(
                     ip=endpoint,
                     cmd=f"curl {endpoint}/metrics",
-                    output=metrics_out,
+                    output=metrics_out_1,
                     message="Histogram values are not present in output",
                 )
 
-            # Parse metrics
-            infinity_value = 0
-            check_value = 0
-            total_value = 0
+            # Parse Sample 1 metrics
+            inf_1, check_1, total_1 = self._parse_wal_fsync_metrics(metrics_out_1)
 
-            for line in metrics_out.splitlines():
-                parts = line.split()
-                if len(parts) >= 2:
-                    if 'le="+Inf"' in line:
-                        infinity_value = float(parts[-1])
-                    elif 'le="0.01"' in line:
-                        check_value = float(parts[-1])
-                    elif "etcd_disk_wal_fsync_duration_seconds_count" in line:
-                        total_value = float(parts[-1])
+            # Wait 30 seconds before second sample
+            time.sleep(30)
+
+            # SAMPLE 2: Get metrics after 30 seconds
+            rc, metrics_out_2, err = self._run_curl_in_pod(
+                f"{endpoint}/metrics", pod_name, grep_pattern=SafeCmdString("etcd_disk_wal_fsync_duration_seconds")
+            )
+
+            if rc != 0:
+                continue  # Skip endpoints that fail to return metrics
+
+            # Parse Sample 2 metrics
+            inf_2, check_2, total_2 = self._parse_wal_fsync_metrics(metrics_out_2)
+
+            # Calculate delta (fsync operations in last 30 seconds)
+            fsync_total = total_2 - total_1
+            fsync_fast = check_2 - check_1  # Fsyncs <= 10ms
+            fsync_slow = fsync_total - fsync_fast  # Fsyncs > 10ms
+
+            # Require minimum sample size for reliable percentage
+            if fsync_total < MIN_FSYNC_THRESHOLD:
+                insufficient_data_endpoints.append((endpoint, fsync_total))
+                continue
 
             # Calculate percentage of slow operations (> 10ms)
-            if total_value > 0:
-                slow_percent = ((infinity_value - check_value) / total_value) * 100
+            slow_percent = (fsync_slow / fsync_total) * 100
 
-                if slow_percent > 1:
-                    slow_endpoints.append((endpoint, slow_percent))
+            # Categorize by severity
+            if slow_percent > CRITICAL_THRESHOLD:
+                failed_endpoints.append((endpoint, slow_percent, fsync_total))
+            elif slow_percent > WARNING_THRESHOLD:
+                warning_endpoints.append((endpoint, slow_percent, fsync_total))
+            else:
+                healthy_endpoints.append((endpoint, slow_percent, fsync_total))
 
-        if slow_endpoints:
+        # Return FAILED if any endpoint exceeds critical threshold (>5%)
+        if failed_endpoints:
             details = "\n".join(
-                [f"  - {ep}: {pct:.2f}% of fsync operations exceed 10ms threshold" for ep, pct in slow_endpoints]
+                [
+                    f"  - {ep}: {pct:.2f}% of fsync operations exceed 10ms threshold ({int(count)} fsyncs sampled)"
+                    for ep, pct, count in failed_endpoints
+                ]
+            )
+            return RuleResult.failed(
+                f"Etcd WAL fsync performance is critically slow on {len(failed_endpoints)} endpoint(s):\n{details}",
+            )
+
+        # Return WARNING if any endpoint exceeds warning threshold (1-5%)
+        if warning_endpoints:
+            details = "\n".join(
+                [
+                    f"  - {ep}: {pct:.2f}% of fsync operations exceed 10ms threshold ({int(count)} fsyncs sampled)"
+                    for ep, pct, count in warning_endpoints
+                ]
             )
             return RuleResult.warning(
-                f"Etcd WAL fsync performance is slow on {len(slow_endpoints)} endpoint(s):\n{details}",
+                f"Etcd WAL fsync performance is slow on {len(warning_endpoints)} endpoint(s):\n{details}",
             )
 
+        if insufficient_data_endpoints:
+            details = "\n".join(
+                [f"  - {ep}: only {int(count)} fsyncs (minimum {MIN_FSYNC_THRESHOLD} required)" for ep, count in insufficient_data_endpoints]
+            )
+            return RuleResult.info(
+                f"Insufficient fsync activity on {len(insufficient_data_endpoints)} endpoint(s) during 30-second sampling window:\n{details}",
+            )
+
+        # All endpoints healthy - show sample sizes for transparency
+        if healthy_endpoints:
+            details = "\n".join(
+                [
+                    f"  - {ep}: {pct:.2f}% slow ({int(count)} fsyncs sampled)"
+                    for ep, pct, count in healthy_endpoints
+                ]
+            )
+            return RuleResult.passed(system_info={"details": details})
+
         return RuleResult.passed()
+
+    def _parse_wal_fsync_metrics(self, metrics_output):
+        """
+        Parse etcd WAL fsync duration histogram metrics.
+
+        Args:
+            metrics_output: Raw metrics output containing histogram buckets
+
+        Returns:
+            Tuple of (infinity_value, check_value, total_value)
+        """
+        infinity_value = 0
+        check_value = 0
+        total_value = 0
+
+        for line in metrics_output.splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                if 'le="+Inf"' in line:
+                    infinity_value = float(parts[-1])
+                elif 'le="0.01"' in line:
+                    check_value = float(parts[-1])
+                elif "etcd_disk_wal_fsync_duration_seconds_count" in line:
+                    total_value = float(parts[-1])
+
+        return infinity_value, check_value, total_value
 
 
 class EtcdBackendCommitPerformanceCheck(EtcdRule):
@@ -510,8 +607,15 @@ class EtcdBackendCommitPerformanceCheck(EtcdRule):
     Check etcd backend commit duration performance.
 
     Ported from HealthChecks EtcdBackendCommitDurationCheck.
-    Monitors backend commit performance from metrics.
-    Warns if more than 1% of commits exceed 32ms threshold.
+    Monitors backend commit performance by sampling metrics twice with a 30-second interval
+    to measure current performance (not cumulative history).
+
+    Status thresholds:
+    - FAILED: >5% of commits exceed 32ms (critical performance issue)
+    - WARNING: 1-5% of commits exceed 32ms (performance degradation)
+    - PASS: <1% of commits exceed 32ms (healthy)
+
+    Requires minimum 50 commits during sampling window for reliable measurement.
     """
 
     objective_hosts = [Objectives.ORCHESTRATOR]
@@ -520,7 +624,10 @@ class EtcdBackendCommitPerformanceCheck(EtcdRule):
 
     def run_rule(self):
         """
-        Check backend commit duration metrics.
+        Check backend commit duration metrics using 2-sample measurement.
+
+        Samples metrics twice with 30-second interval to measure current performance
+        instead of cumulative history since etcd restart.
 
         Returns:
             RuleResult: Warning if performance is slow, passed otherwise
@@ -547,13 +654,23 @@ class EtcdBackendCommitPerformanceCheck(EtcdRule):
         if not endpoints:
             return RuleResult.failed("No etcd endpoints found")
 
-        # Check performance metrics for each endpoint
-        slow_endpoints = []
+        # Minimum commits required during sampling window for reliable measurement
+        MIN_COMMITS_THRESHOLD = 50
+
+        # Thresholds for status determination
+        WARNING_THRESHOLD = 1  # >1% = warning
+        CRITICAL_THRESHOLD = 5  # >5% = failed
+
+        # Check performance metrics for each endpoint using 2-sample approach
+        failed_endpoints = []
+        warning_endpoints = []
+        insufficient_data_endpoints = []
+        healthy_endpoints = []
         pod_name = self._get_etcd_pod_name()  # Get once and reuse for all curl calls
 
         for endpoint in endpoints:
-            # Get backend commit metrics
-            rc, metrics_out, err = self._run_curl_in_pod(
+            # SAMPLE 1: Get initial metrics
+            rc, metrics_out_1, err = self._run_curl_in_pod(
                 f"{endpoint}/metrics", pod_name, grep_pattern=SafeCmdString("etcd_disk_backend_commit_duration_seconds")
             )
 
@@ -561,42 +678,118 @@ class EtcdBackendCommitPerformanceCheck(EtcdRule):
                 continue  # Skip endpoints that fail to return metrics
 
             # Verify required histogram values are present
-            if not all(k in metrics_out for k in ("Inf", "0.032", "etcd_disk_backend_commit_duration_seconds_count")):
+            if not all(k in metrics_out_1 for k in ("Inf", "0.032", "etcd_disk_backend_commit_duration_seconds_count")):
                 raise UnExpectedSystemOutput(
                     ip=endpoint,
                     cmd=f"curl {endpoint}/metrics",
-                    output=metrics_out,
+                    output=metrics_out_1,
                     message="Histogram values are not present in output",
                 )
 
-            # Parse metrics
-            infinity_value = 0
-            check_value = 0
-            total_value = 0
+            # Parse Sample 1 metrics
+            inf_1, check_1, total_1 = self._parse_backend_commit_metrics(metrics_out_1)
 
-            for line in metrics_out.splitlines():
-                parts = line.split()
-                if len(parts) >= 2:
-                    if 'le="+Inf"' in line:
-                        infinity_value = float(parts[-1])
-                    elif 'le="0.032"' in line:
-                        check_value = float(parts[-1])
-                    elif "etcd_disk_backend_commit_duration_seconds_count" in line:
-                        total_value = float(parts[-1])
+            # Wait 30 seconds before second sample
+            time.sleep(30)
+
+            # SAMPLE 2: Get metrics after 30 seconds
+            rc, metrics_out_2, err = self._run_curl_in_pod(
+                f"{endpoint}/metrics", pod_name, grep_pattern=SafeCmdString("etcd_disk_backend_commit_duration_seconds")
+            )
+
+            if rc != 0:
+                continue  # Skip endpoints that fail to return metrics
+
+            # Parse Sample 2 metrics
+            inf_2, check_2, total_2 = self._parse_backend_commit_metrics(metrics_out_2)
+
+            # Calculate delta (commits in last 30 seconds)
+            commits_total = total_2 - total_1
+            commits_fast = check_2 - check_1  # Commits <= 32ms
+            commits_slow = commits_total - commits_fast  # Commits > 32ms
+
+            # Require minimum sample size for reliable percentage
+            if commits_total < MIN_COMMITS_THRESHOLD:
+                insufficient_data_endpoints.append((endpoint, commits_total))
+                continue
 
             # Calculate percentage of slow operations (> 32ms)
-            if total_value > 0:
-                slow_percent = ((infinity_value - check_value) / total_value) * 100
+            slow_percent = (commits_slow / commits_total) * 100
 
-                if slow_percent > 1:
-                    slow_endpoints.append((endpoint, slow_percent))
+            # Categorize by severity
+            if slow_percent > CRITICAL_THRESHOLD:
+                failed_endpoints.append((endpoint, slow_percent, commits_total))
+            elif slow_percent > WARNING_THRESHOLD:
+                warning_endpoints.append((endpoint, slow_percent, commits_total))
+            else:
+                healthy_endpoints.append((endpoint, slow_percent, commits_total))
 
-        if slow_endpoints:
+        # Return FAILED if any endpoint exceeds critical threshold (>5%)
+        if failed_endpoints:
             details = "\n".join(
-                [f"  - {ep}: {pct:.2f}% of commits exceed 32ms threshold" for ep, pct in slow_endpoints]
+                [
+                    f"  - {ep}: {pct:.2f}% of commits exceed 32ms threshold ({int(count)} commits sampled)"
+                    for ep, pct, count in failed_endpoints
+                ]
+            )
+            return RuleResult.failed(
+                f"Etcd backend commit performance is critically slow on {len(failed_endpoints)} endpoint(s):\n{details}",
+            )
+
+        # Return WARNING if any endpoint exceeds warning threshold (1-5%)
+        if warning_endpoints:
+            details = "\n".join(
+                [
+                    f"  - {ep}: {pct:.2f}% of commits exceed 32ms threshold ({int(count)} commits sampled)"
+                    for ep, pct, count in warning_endpoints
+                ]
             )
             return RuleResult.warning(
-                f"Etcd backend commit performance is slow on {len(slow_endpoints)} endpoint(s):\n{details}",
+                f"Etcd backend commit performance is slow on {len(warning_endpoints)} endpoint(s):\n{details}",
             )
 
+        if insufficient_data_endpoints:
+            details = "\n".join(
+                [f"  - {ep}: only {int(count)} commits (minimum {MIN_COMMITS_THRESHOLD} required)" for ep, count in insufficient_data_endpoints]
+            )
+            return RuleResult.info(
+                f"Insufficient commit activity on {len(insufficient_data_endpoints)} endpoint(s) during 30-second sampling window:\n{details}",
+            )
+
+        # All endpoints healthy - show sample sizes for transparency
+        if healthy_endpoints:
+            details = "\n".join(
+                [
+                    f"  - {ep}: {pct:.2f}% slow ({int(count)} commits sampled)"
+                    for ep, pct, count in healthy_endpoints
+                ]
+            )
+            return RuleResult.passed(system_info={"details": details})
+
         return RuleResult.passed()
+
+    def _parse_backend_commit_metrics(self, metrics_output):
+        """
+        Parse etcd backend commit duration histogram metrics.
+
+        Args:
+            metrics_output: Raw metrics output containing histogram buckets
+
+        Returns:
+            Tuple of (infinity_value, check_value, total_value)
+        """
+        infinity_value = 0
+        check_value = 0
+        total_value = 0
+
+        for line in metrics_output.splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                if 'le="+Inf"' in line:
+                    infinity_value = float(parts[-1])
+                elif 'le="0.032"' in line:
+                    check_value = float(parts[-1])
+                elif "etcd_disk_backend_commit_duration_seconds_count" in line:
+                    total_value = float(parts[-1])
+
+        return infinity_value, check_value, total_value

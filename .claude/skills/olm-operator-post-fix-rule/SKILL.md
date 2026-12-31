@@ -409,7 +409,7 @@ Before adding a helper to a rule, check the base class and
 all existing rules in the same domain for reusable logic.
 If two or more rules need the same logic, move it to the
 base class and update them to use it.
-
+Do not modify rules marked as `MULTI_KCS`.
 
 Some existing rules predate the "run the Diagnostic Steps as written" policy (they read `-o json` instead of the KCS
 command, or list steps as "not automated"). Reuse their structure, not those shortcuts.

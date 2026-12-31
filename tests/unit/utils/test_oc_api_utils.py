@@ -171,3 +171,35 @@ class TestResourceLimit:
         assert mock_operator._mark_resource_limit.called is marked
         if marked:
             mock_operator._mark_resource_limit.assert_called_once_with("etcdctl version", err)
+
+    @pytest.mark.parametrize("method", ["select_resources", "select_single_resource"])
+    @pytest.mark.parametrize(
+        ("error", "marked"),
+        [
+            (
+                OpenShiftPythonException(
+                    '[Unable to read object]\n"err": "runtime/cgo: pthread_create failed\\nSIGABRT: abort"',
+                    result=Mock(err=Mock(return_value="runtime/cgo: pthread_create failed\nSIGABRT: abort")),
+                ),
+                True,
+            ),
+            (OpenShiftPythonException("[Unable to read object] forbidden"), False),
+        ],
+    )
+    @patch("in_cluster_checks.utils.oc_api_utils.oc")
+    def test_selector_error_marks_operator_before_a_rule_can_catch_it(
+        self, mock_oc, method, error, marked, oc_api, mock_operator
+    ):
+        """A rule may catch the error and return e.g. NOT_APPLICABLE, so the mark is set before re-raising."""
+        self._invoke_result(mock_oc, 0, "", "")
+        mock_oc.selector.side_effect = error
+
+        with pytest.raises(OpenShiftPythonException):
+            getattr(oc_api, method)("network.operator/cluster")
+
+        assert mock_operator._mark_resource_limit.called is marked
+        if marked:
+            # The oc stderr (with real line breaks), not the JSON dump of str(error)
+            mock_operator._mark_resource_limit.assert_called_once_with(
+                "oc get network.operator/cluster", "runtime/cgo: pthread_create failed\nSIGABRT: abort"
+            )

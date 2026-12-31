@@ -274,7 +274,10 @@ class Operator:
     def _mark_resource_limit(self, cmd: str | SafeCmdString, error: str):
         """Mark the result as affected by the process/thread limit, keeping its status, and log the error."""
         self.resource_limit_error = True
-        self._rule_log.append(f"A process or thread could not be created for: {cmd}\n{error}")
+        # Only the line with the error: a Go program that cannot create a thread also prints all its stacks
+        lines = error.strip().splitlines()
+        error_line = next((line for line in lines if is_resource_limit_error(line)), lines[0] if lines else "")
+        self._rule_log.append(f"A process or thread could not be created for: {cmd}\n{error_line.strip()[:300]}")
 
     def _note_resource_limit(self, cmd: str | SafeCmdString, return_code: int, err: str):
         """Mark the result if a command failed because a process or thread could not be created.

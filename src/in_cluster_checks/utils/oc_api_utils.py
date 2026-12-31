@@ -22,8 +22,9 @@ Usage:
 
 import json
 import logging
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterator, Optional
 
 import openshift_client as oc
 
@@ -392,6 +393,21 @@ class OcApiUtils:
 
         return selector_kwargs
 
+    @contextmanager
+    def _mark_resource_limit_error(self, cmd: str) -> Iterator[None]:
+        """Mark the operator if the oc command could not create a process or thread, and re-raise.
+
+        The mark is set here because a rule may catch the error and return a result (e.g. NOT_APPLICABLE).
+        """
+        try:
+            yield
+        except Exception as e:
+            if is_resource_limit_exception(e):
+                # The oc stderr, not str(e): an OpenShiftPythonException is a JSON dump with the stderr on one line
+                result = getattr(e, "result", None)
+                self.operator._mark_resource_limit(cmd, result.err() if result is not None else str(e))
+            raise
+
     def select_resources(
         self,
         resource_type: str,
@@ -424,7 +440,7 @@ class OcApiUtils:
             resource_type, namespace, labels, field_selector, all_namespaces
         )
 
-        with oc.timeout(timeout):
+        with oc.timeout(timeout), self._mark_resource_limit_error(f"oc get {resource_type}"):
             if namespace:
                 with oc.project(namespace):
                     result = oc.selector(resource_type, **selector_kwargs).objects()
@@ -469,7 +485,7 @@ class OcApiUtils:
             resource_type, namespace, labels, field_selector, all_namespaces
         )
 
-        with oc.timeout(timeout):
+        with oc.timeout(timeout), self._mark_resource_limit_error(f"oc get {resource_type}"):
             if namespace:
                 with oc.project(namespace):
                     result = oc.selector(resource_type, **selector_kwargs).object(ignore_not_found=True)

@@ -282,7 +282,8 @@ with equivalent logic, a different command or a different data source, and don't
 placeholder (`<namespace>`, `<pod>`, `<cr-name>`, `$OPERATOR_NS`), with values read from the cluster.
 
 **`| grep` stages.** Run them with the `grep` argument of `oc_api.run_oc_command()`, which pipes `oc` into `grep`
-without a shell, so only the matching lines are read:
+without a shell, so only the matching lines reach the rule (`oc` still reads the full source; the grep filters
+client-side):
 
 ```python
 rc, out, err = self.oc_api.run_oc_command(
@@ -298,6 +299,27 @@ rc, out, err = self.oc_api.run_oc_command(
 - A table output's header row is not a resource row. With `grep -v` the header usually survives the filter, but the
   pattern can also drop it: when the KCS says "any row returned", skip the first line only if it is the header (its
   columns are the column names, e.g. `NAMESPACE  NAME ...`); otherwise it is a resource row and counts.
+- **A `| grep` stage makes a command not heavy only when it selects the specific lines the KCS reads**: its pattern
+  is the message, resource name or policy name the KCS looks for, so only those lines reach the rule. A grep that
+  keeps most of the output (a `-v` that drops only noise, a generic word such as `error` or `warning`, a field every
+  line carries) doesn't count: judge the command as if it had no grep. When it does count, this covers `oc logs` and
+  also `oc adm node-logs`, including API server audit logs, e.g.
+  `oc adm node-logs --role=master --path=kube-apiserver/audit.log | grep '<resource-or-policy-name>'` where the
+  fragment is the resource or policy name the KCS's filter selects on, not a key every audit event has (`"verb"`,
+  `responseStatus`, `"kind":"Event"`). Run it with `grep=` and raise `timeout` for a large source (e.g. 300 s for
+  audit logs); don't classify it as heavy.
+  **The grep does not reduce the cluster-side read.** It filters client-side: for `oc logs` and `oc adm node-logs`
+  the API server (and, for node logs, each node) still reads and sends the full log, and the grep only drops lines
+  after they arrive. The cost that remains is a read-only transfer bounded by `timeout`, so these commands are
+  allowed. State that cost in the plan (Step 4) and the rule docstring: the source read in full (e.g. the full audit
+  log from every master) and the timeout that bounds it.
+- **`jq`, `sort` and `uniq -c` stages after the grep** run in Python on the grep output, with the same filter,
+  fields and counting (e.g. `jq 'select(.responseStatus.code==403)'` becomes parsing each line as JSON and keeping
+  code 403; `sort | uniq -c` becomes a count per distinct line). When a line can carry a prefix before the JSON
+  (`oc adm node-logs` on several nodes), parse it from the first `{`. Write the full KCS pipeline in the docstring
+  and say which stages run in Python.
+- **Commands that use `awk` are not accepted.** A confirming step with an `awk` stage can't be run: no rule for the
+  operator; report it in Step 8.
 
 **Large output.** When a command as written would return a large output, narrow it so it returns only what the
 KCS looks for, while still finding everything the original finds:
@@ -306,7 +328,8 @@ KCS looks for, while still finding everything the original finds:
 |---|---|
 | prints a large output that the KCS then reads for one message | adding the grep for that message (`\| grep -i "<fragment>"`) |
 | lists a large resource set cluster-wide (`oc get pods -A`, events, secrets) when the KCS only cares about some | the namespace, label or field selector that matches what the KCS looks for |
-| `oc logs` with no `--since`/`--tail` bound | the grep for the message the KCS looks for (only matching lines are read). Add `--since` only when the KCS gives a time window: a bound of your own can miss older confirming messages |
+| `oc adm node-logs` (audit or other node logs) read whole and then filtered by `jq` | the grep for a fragment that every line the `jq` filter keeps must contain (e.g. the policy or resource name it selects on); the `jq` stage then runs in Python |
+| `oc logs` with no `--since`/`--tail` bound | the grep for the message the KCS looks for (only matching lines reach the rule; `oc` still reads the full log). Add `--since` only when the KCS gives a time window: a bound of your own can miss older confirming messages |
 
 Every narrowing goes into the plan (Step 4) and the rule docstring, with the reason. If a command can't be narrowed
 without losing what it confirms, it can't be run: see below.
@@ -318,7 +341,7 @@ Do not create the rule if any command that confirms the problem is:
 | Not run because it is | Examples |
 |---|---|
 | **Unsafe (writes or side effects)** | create, patch, delete, scale, restart, `oc exec`/`oc rsh` into workloads, `--dry-run=server` (it still runs admission webhooks) |
-| **Heavy, and can't be narrowed** | audit-log scans, a full log or resource dump that the KCS reads as a whole |
+| **Heavy, and can't be narrowed** | a full log or resource dump that the KCS reads as a whole, with no fragment to grep for. A command is not heavy (audit-log scans included) when its `\| grep`, as written or added from the "Large output" table, selects only the specific lines the KCS reads (the message, resource or policy name it looks for); a grep that keeps most of the output doesn't make it lightweight. The grep filters client-side and doesn't reduce the full cluster-side read for `oc adm node-logs` or `oc logs`; such a command stays allowed because the remaining cost is a read-only transfer bounded by `timeout`, and that cost must be stated in the plan and docstring |
 | **Needs input the rule doesn't have** | a user or service account to impersonate (`oc auth can-i --as=<user>`), a tenant account, a file the KCS asks you to prepare |
 
 In each case **don't create the rule and don't ship a weaker rule** that drops or replaces the step. Report it in the
@@ -561,7 +584,7 @@ also hides rows it shouldn't). The rule follows the KCS; these are for the artic
 
 **3. Operators without a rule**: every operator for which no rule was created (or an existing rule no longer
 qualifies), with the KCS id, the command (short, no copied paragraphs), the reason (unsafe, heavy or needs input)
-and what exactly makes it so (for example "audit log scan", "creates a test CR").
+and what exactly makes it so (for example "full log dump with no fragment to grep for", "creates a test CR").
 
 ## Step 9: commit, push, PR (ask before each)
 

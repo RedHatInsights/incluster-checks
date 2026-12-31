@@ -88,6 +88,27 @@ nameserver 192.168.1.1
 nameserver 8.8.8.8
 """
 
+    # dig answers a non-recursive root NS query with empty stdout and rc=0 when the server replies,
+    # and rc=9 ("no servers could be reached") when no reply arrives within the timeout.
+    dig_cmd_192 = "dig @192.168.1.1 +time=2 +tries=1 +norecurse +short . NS"
+    dig_cmd_8888 = "dig @8.8.8.8 +time=2 +tries=1 +norecurse +short . NS"
+    ping_cmd_192 = "ping -c 1 -W 2 192.168.1.1"
+    ping_cmd_8888 = "ping -c 1 -W 2 8.8.8.8"
+    # IPv6 forms seen on real clusters: ULA and zone-scoped link-local
+    dig_cmd_v6_ula = "dig @fd2e:6f44:5dd8:a::1 +time=2 +tries=1 +norecurse +short . NS"
+    dig_cmd_v6_link_local = "dig @fe80::5054:ff:fe04:ccae%br-ex +time=2 +tries=1 +norecurse +short . NS"
+    dig_cmd_v6_dead = "dig @fd2e:6f44:5dd8:10::1 +time=2 +tries=1 +norecurse +short . NS"
+
+    dig_available = {"which dig": CmdOutput("/usr/bin/dig")}
+    dig_missing_ping_available = {
+        "which dig": CmdOutput("", return_code=1),
+        "which ping": CmdOutput("/usr/sbin/ping"),
+    }
+    no_probe_tool = {
+        "which dig": CmdOutput("", return_code=1),
+        "which ping": CmdOutput("", return_code=1),
+    }
+
     scenario_passed = [
         RuleScenarioParams(
             scenario_title="all_dns_servers_reachable_from_operator",
@@ -95,8 +116,9 @@ nameserver 8.8.8.8
                 "run_data_collector": Mock(return_value={"orchestrator_ip1": ["192.168.1.1", "8.8.8.8"]}),
             },
             cmd_input_output_dict={
-                "ping -c 1 -W 2 192.168.1.1": CmdOutput("PING 192.168.1.1 (192.168.1.1) 56(84) bytes of data.\n"),
-                "ping -c 1 -W 2 8.8.8.8": CmdOutput("PING 8.8.8.8 (8.8.8.8) 56(84) bytes of data.\n"),
+                **dig_available,
+                dig_cmd_192: CmdOutput(""),
+                dig_cmd_8888: CmdOutput(""),
             },
         ),
         RuleScenarioParams(
@@ -105,11 +127,12 @@ nameserver 8.8.8.8
                 "run_data_collector": Mock(return_value={"orchestrator_ip1": []}),
             },
             cmd_input_output_dict={
+                **dig_available,
                 "ls /etc/resolv.conf": CmdOutput("/etc/resolv.conf"),
                 "cat /etc/resolv.conf": CmdOutput(resolv_conf_content),
                 "hostname -I": CmdOutput("10.0.0.10 10.0.0.11\n"),  # Node IPs (different from DNS servers)
-                "ping -c 1 -W 2 192.168.1.1": CmdOutput("PING 192.168.1.1 (192.168.1.1) 56(84) bytes of data.\n"),
-                "ping -c 1 -W 2 8.8.8.8": CmdOutput("PING 8.8.8.8 (8.8.8.8) 56(84) bytes of data.\n"),
+                dig_cmd_192: CmdOutput(""),
+                dig_cmd_8888: CmdOutput(""),
             },
         ),
         RuleScenarioParams(
@@ -118,11 +141,39 @@ nameserver 8.8.8.8
                 "run_data_collector": Mock(return_value={}),
             },
             cmd_input_output_dict={
+                **dig_available,
                 "ls /etc/resolv.conf": CmdOutput("/etc/resolv.conf"),
                 "cat /etc/resolv.conf": CmdOutput(resolv_conf_content),
                 "hostname -I": CmdOutput("10.0.0.10 10.0.0.11\n"),
-                "ping -c 1 -W 2 192.168.1.1": CmdOutput("PING 192.168.1.1 (192.168.1.1) 56(84) bytes of data.\n"),
-                "ping -c 1 -W 2 8.8.8.8": CmdOutput("PING 8.8.8.8 (8.8.8.8) 56(84) bytes of data.\n"),
+                dig_cmd_192: CmdOutput(""),
+                dig_cmd_8888: CmdOutput(""),
+            },
+        ),
+        RuleScenarioParams(
+            # IPv6 addresses, including a zone-scoped link-local, must survive SafeCmdString quoting
+            scenario_title="ipv6_and_link_local_dns_servers_reachable",
+            tested_object_mock_dict={
+                "run_data_collector": Mock(
+                    return_value={
+                        "orchestrator_ip1": ["fd2e:6f44:5dd8:a::1", "fe80::5054:ff:fe04:ccae%br-ex"],
+                    }
+                ),
+            },
+            cmd_input_output_dict={
+                **dig_available,
+                dig_cmd_v6_ula: CmdOutput(""),
+                dig_cmd_v6_link_local: CmdOutput(""),
+            },
+        ),
+        RuleScenarioParams(
+            scenario_title="dig_missing_falls_back_to_ping_all_reachable",
+            tested_object_mock_dict={
+                "run_data_collector": Mock(return_value={"orchestrator_ip1": ["192.168.1.1", "8.8.8.8"]}),
+            },
+            cmd_input_output_dict={
+                **dig_missing_ping_available,
+                ping_cmd_192: CmdOutput("PING 192.168.1.1 (192.168.1.1) 56(84) bytes of data.\n"),
+                ping_cmd_8888: CmdOutput("PING 8.8.8.8 (8.8.8.8) 56(84) bytes of data.\n"),
             },
         ),
     ]
@@ -134,10 +185,33 @@ nameserver 8.8.8.8
                 "run_data_collector": Mock(return_value={"orchestrator_ip1": ["192.168.1.1", "8.8.8.8"]}),
             },
             cmd_input_output_dict={
-                "ping -c 1 -W 2 192.168.1.1": CmdOutput("PING 192.168.1.1 (192.168.1.1) 56(84) bytes of data.\n"),
-                "ping -c 1 -W 2 8.8.8.8": CmdOutput("", return_code=1),
+                **dig_available,
+                dig_cmd_192: CmdOutput(""),
+                dig_cmd_8888: CmdOutput("", return_code=9, err=";; no servers could be reached"),
             },
-            failed_msg="Following DNS servers from DNS operator upstream resolvers unreachable: 8.8.8.8",
+            failed_msg=(
+                "Following DNS servers from DNS operator upstream resolvers "
+                "did not respond to a DNS query: 8.8.8.8"
+            ),
+        ),
+        RuleScenarioParams(
+            # Field case: resolver answers ICMP but serves nothing on port 53, so the old
+            # ping-based check passed it while dig correctly reports it (PDRIVE-1343)
+            scenario_title="ipv6_resolver_answers_icmp_but_serves_no_dns",
+            tested_object_mock_dict={
+                "run_data_collector": Mock(
+                    return_value={"orchestrator_ip1": ["fd2e:6f44:5dd8:10::1", "fd2e:6f44:5dd8:a::1"]}
+                ),
+            },
+            cmd_input_output_dict={
+                **dig_available,
+                dig_cmd_v6_dead: CmdOutput("", return_code=9, err=";; no servers could be reached"),
+                dig_cmd_v6_ula: CmdOutput(""),
+            },
+            failed_msg=(
+                "Following DNS servers from DNS operator upstream resolvers "
+                "did not respond to a DNS query: fd2e:6f44:5dd8:10::1"
+            ),
         ),
         RuleScenarioParams(
             scenario_title="no_dns_servers_found",
@@ -149,19 +223,32 @@ nameserver 8.8.8.8
             },
             failed_msg="No DNS servers found at /etc/resolv.conf",
         ),
+    ]
+
+    scenario_warning = [
         RuleScenarioParams(
-            scenario_title="dns_config_mismatch_across_orchestrators",
+            # Silent ICMP is inconclusive, so the ping fallback warns instead of failing (PDRIVE-1343)
+            scenario_title="dig_missing_and_ping_unanswered_warns",
             tested_object_mock_dict={
-                "run_data_collector": Mock(
-                    return_value={
-                        "10.0.0.1": ["192.168.1.1", "8.8.8.8"],
-                        "10.0.0.2": ["192.168.1.1", "8.8.4.4"],
-                    }
-                ),
+                "run_data_collector": Mock(return_value={"orchestrator_ip1": ["192.168.1.1", "8.8.8.8"]}),
             },
-            cmd_input_output_dict={},
-            failed_msg="DNS configuration mismatch across orchestrators:\n10.0.0.1: 192.168.1.1, 8.8.8.8\n10.0.0.2: 192.168.1.1, 8.8.4.4",
+            cmd_input_output_dict={
+                **dig_missing_ping_available,
+                ping_cmd_192: CmdOutput("PING 192.168.1.1 (192.168.1.1) 56(84) bytes of data.\n"),
+                ping_cmd_8888: CmdOutput("", return_code=1),
+            },
+            failed_msg=(
+                "dig is not available on this node, so DNS servers from DNS operator upstream resolvers "
+                "were probed with ICMP ping, which they may block while still serving DNS. "
+                "Did not respond to ping: 8.8.8.8"
+            ),
         ),
+    ]
+
+    prerequisite_scenarios = [
+        ("dig_available", dig_available, True),
+        ("dig_missing_ping_available", dig_missing_ping_available, True),
+        ("no_probe_tool_available", no_probe_tool, False),
     ]
 
     @pytest.mark.parametrize("scenario_params", scenario_passed)
@@ -171,3 +258,18 @@ nameserver 8.8.8.8
     @pytest.mark.parametrize("scenario_params", scenario_failed)
     def test_scenario_failed(self, scenario_params, tested_object):
         RuleTestBase.test_scenario_failed(self, scenario_params, tested_object)
+
+    @pytest.mark.parametrize("scenario_params", scenario_warning)
+    def test_scenario_warning(self, scenario_params, tested_object):
+        RuleTestBase.test_scenario_warning(self, scenario_params, tested_object)
+
+    @pytest.mark.parametrize("title, cmd_outputs, expected_fulfilled", prerequisite_scenarios)
+    def test_prerequisite(self, title, cmd_outputs, expected_fulfilled, tested_object):
+        """Prerequisite is met when either dig or ping is available."""
+        scenario_params = RuleScenarioParams(scenario_title=title, cmd_input_output_dict=cmd_outputs)
+        self._init_validation_object(tested_object, scenario_params)
+
+        with self._apply_patches(scenario_params, tested_object):
+            result = tested_object.is_prerequisite_fulfilled()
+
+        assert result.fulfilled is expected_fulfilled, f"Unexpected prerequisite result for scenario: {title}"

@@ -76,11 +76,17 @@ class VerifyDnsReachability(Rule):
     """
     Verify DNS server reachability.
 
-    This validation checks if DNS servers are reachable via ICMP ping:
+    This validation checks if DNS servers respond on this node:
     1. Gets DNS servers from cluster DNS operator config
     2. If not found, reads DNS servers from /etc/resolv.conf on this node
-    3. Tests if each DNS server is reachable via ping
+    3. Probes each DNS server, preferring dig over ping
     4. Reports which DNS servers are reachable/unreachable from this node
+
+    dig is preferred because DNS runs over UDP/TCP port 53: hardened DNS
+    servers commonly drop ICMP echo requests while serving queries normally,
+    so a ping-based check reports healthy servers as unreachable. ping is
+    only used when dig is missing, and because its result is inconclusive a
+    silent server is then reported as a warning rather than a failure.
     """
 
     objective_hosts = [Objectives.ALL_NODES]
@@ -91,19 +97,88 @@ class VerifyDnsReachability(Rule):
         "https://redhat.atlassian.net/wiki/spaces/PDRIVE/pages/418450933/Verify+DNS+reachability",
     ]
     RESOLV_CONF_PATH = "/etc/resolv.conf"
+    DIG_TOOL = "dig"
+    PING_TOOL = "ping"
+    # Ordered by preference: dig probes DNS itself, ping only proves the host answers ICMP
+    PROBE_TOOLS = (DIG_TOOL, PING_TOOL)
+    # None until probed; "" once probed and neither tool was found
+    _probe_tool: str | None = None
 
     def is_prerequisite_fulfilled(self) -> PrerequisiteResult:
         """
-        Check if ping binary is available on this node.
+        Check if a DNS probe binary is available on this node.
 
         Returns:
-            PrerequisiteResult indicating if ping is available
+            PrerequisiteResult indicating if dig or ping is available
         """
-        return_code, _, _ = self.run_cmd(SafeCmdString("which ping"))
-        if return_code != 0:
-            return PrerequisiteResult.not_met("ping binary not available on this node")
+        if not self._find_probe_tool():
+            return PrerequisiteResult.not_met("neither dig nor ping binary available on this node")
 
         return PrerequisiteResult.met()
+
+    def _find_probe_tool(self) -> str:
+        """
+        Find the probe tool to use on this node, preferring dig over ping.
+
+        Cached per node so the prerequisite check and run_rule do not repeat the lookup.
+
+        Returns:
+            Name of the first available tool, or empty string if none are available
+        """
+        if self._probe_tool is None:
+            self._probe_tool = self._detect_probe_tool()
+
+        return self._probe_tool
+
+    def _detect_probe_tool(self) -> str:
+        """
+        Probe the node for an available tool, in PROBE_TOOLS preference order.
+
+        Returns:
+            Name of the first available tool, or empty string if none are available
+        """
+        for tool in self.PROBE_TOOLS:
+            return_code, _, _ = self.run_cmd(SafeCmdString("which {tool}").format(tool=tool))
+            if return_code == 0:
+                return tool
+
+        return ""
+
+    def _build_probe_cmd(self, probe_tool: str, dns_server: str) -> SafeCmdString:
+        """
+        Build the reachability probe command for a single DNS server.
+
+        Args:
+            probe_tool: Tool to probe with (dig or ping)
+            dns_server: DNS server IP address to probe
+
+        Returns:
+            SafeCmdString for the probe command
+        """
+        if probe_tool == self.DIG_TOOL:
+            # Non-recursive root NS query: answerable by any DNS server from local data, so the
+            # check never depends on upstream/internet recursion (relevant for disconnected clusters).
+            return SafeCmdString("dig @{dns_ip} +time=2 +tries=1 +norecurse +short . NS").format(dns_ip=dns_server)
+
+        return SafeCmdString("ping -c 1 -W 2 {dns_ip}").format(dns_ip=dns_server)
+
+    def _is_dns_server_responding(self, probe_tool: str, dns_server: str) -> bool:
+        """
+        Check whether a single DNS server responds to the probe.
+
+        dig returns 0 when the server replied (including NXDOMAIN/REFUSED) and 9 when no reply
+        was received, so only the return code is meaningful - output may legitimately be empty.
+
+        Args:
+            probe_tool: Tool to probe with (dig or ping)
+            dns_server: DNS server IP address to probe
+
+        Returns:
+            True if the server responded to the probe
+        """
+        return_code, _, _ = self.run_cmd(self._build_probe_cmd(probe_tool, dns_server))
+
+        return return_code == 0
 
     def run_rule(self) -> RuleResult:
         """
@@ -112,24 +187,10 @@ class VerifyDnsReachability(Rule):
         Returns:
             RuleResult indicating DNS reachability status for this node
         """
-        # Get DNS servers from DNS operator config (shared across all nodes)
+        # Cluster-scoped config: collected once via the single orchestrator and cached across
+        # node instances, so this yields {orchestrator_host_name: [dns_servers]} with one entry.
         dns_operator_config = self.run_data_collector(DnsOperatorConfigCollector)
-        # dns_operator_config is dict: {orchestrator_ip: [dns_servers]}
-
-        # Handle empty dict case (no orchestrators returned data)
         dns_servers = next(iter(dns_operator_config.values()), [])
-
-        # Validate DNS configuration consistency across orchestrators
-        if dns_operator_config:
-            dns_configs_set = {tuple(sorted(servers)) for servers in dns_operator_config.values()}
-            if len(dns_configs_set) > 1:
-                # Configuration mismatch - report which orchestrators have different configs
-                config_details = []
-                for orch_ip, servers in dns_operator_config.items():
-                    config_details.append(f"{orch_ip}: {', '.join(servers) if servers else '(empty)'}")
-                return RuleResult.failed(
-                    "DNS configuration mismatch across orchestrators:\n" + "\n".join(config_details)
-                )
 
         if dns_servers:
             source = "DNS operator upstream resolvers"
@@ -141,28 +202,48 @@ class VerifyDnsReachability(Rule):
         if not dns_servers:
             return RuleResult.failed(f"No DNS servers found at {source}")
 
-        # Test DNS server reachability
+        probe_tool = self._find_probe_tool()
         reachable = []
         unreachable = []
 
         for dns_server in dns_servers:
-            # Simple connectivity check - ping DNS server with 1 packet, 2 second timeout
-            ping_cmd = SafeCmdString("ping -c 1 -W 2 {dns_ip}").format(dns_ip=dns_server)
-            return_code, _, _ = self.run_cmd(ping_cmd)
-
-            # Success if ping returned 0 (DNS server responded to ICMP)
-            if return_code == 0:
+            if self._is_dns_server_responding(probe_tool, dns_server):
                 reachable.append(dns_server)
             else:
                 unreachable.append(dns_server)
 
-        # Return result for this node
         if unreachable:
-            unreachable_list = ", ".join(unreachable)
-            return RuleResult.failed(f"Following DNS servers from {source} unreachable: {unreachable_list}")
+            return self._build_unreachable_result(probe_tool, source, unreachable)
 
         reachable_list = ", ".join(reachable)
         return RuleResult.passed(f"All DNS servers from {source} are reachable: {reachable_list}")
+
+    def _build_unreachable_result(self, probe_tool: str, source: str, unreachable: list[str]) -> RuleResult:
+        """
+        Build the result for DNS servers that did not answer the probe.
+
+        A silent ICMP probe is inconclusive - DNS servers commonly block echo requests while
+        serving queries normally - so ping-based findings are reported as a warning.
+
+        Args:
+            probe_tool: Tool used to probe (dig or ping)
+            source: Where the DNS server list came from
+            unreachable: DNS servers that did not respond
+
+        Returns:
+            RuleResult with FAILED status for dig probes, WARNING status for ping probes
+        """
+        unreachable_list = ", ".join(unreachable)
+
+        if probe_tool == self.DIG_TOOL:
+            return RuleResult.failed(
+                f"Following DNS servers from {source} did not respond to a DNS query: {unreachable_list}"
+            )
+
+        return RuleResult.warning(
+            f"dig is not available on this node, so DNS servers from {source} were probed with ICMP ping, "
+            f"which they may block while still serving DNS. Did not respond to ping: {unreachable_list}"
+        )
 
     def _get_local_nameservers(self) -> list[str]:
         """

@@ -295,8 +295,9 @@ rc, out, err = self.oc_api.run_oc_command(
   becomes `|`, `\(`/`\)` become `(`/`)`, a literal `|` `(` `+` `?` `{` becomes escaped). `\b` and anchors work as is.
 - No match is an empty stdout with `rc` 0, not an error; `rc` and `stderr` are `oc`'s.
 - In tests the mock key gets the grep value as a third element: `("logs", (...args), "-i ignoring <kind> outside")`.
-- A table output's header row is not a resource row: with `grep -v`, the header survives the filter, so skip it when
-  the KCS says "any row returned".
+- A table output's header row is not a resource row. With `grep -v` the header usually survives the filter, but the
+  pattern can also drop it: when the KCS says "any row returned", skip the first line only if it is the header (its
+  columns are the column names, e.g. `NAMESPACE  NAME ...`); otherwise it is a resource row and counts.
 
 **Large output.** When a command as written would return a large output, narrow it so it returns only what the
 KCS looks for, while still finding everything the original finds:
@@ -305,7 +306,7 @@ KCS looks for, while still finding everything the original finds:
 |---|---|
 | prints a large output that the KCS then reads for one message | adding the grep for that message (`\| grep -i "<fragment>"`) |
 | lists a large resource set cluster-wide (`oc get pods -A`, events, secrets) when the KCS only cares about some | the namespace, label or field selector that matches what the KCS looks for |
-| `oc logs` with no `--since`/`--tail` bound | a bound (`--since=<window>`), said in the finding header |
+| `oc logs` with no `--since`/`--tail` bound | the grep for the message the KCS looks for (only matching lines are read). Add `--since` only when the KCS gives a time window: a bound of your own can miss older confirming messages |
 
 Every narrowing goes into the plan (Step 4) and the rule docstring, with the reason. If a command can't be narrowed
 without losing what it confirms, it can't be run: see below.
@@ -527,7 +528,9 @@ pytest --cov=src/in_cluster_checks --cov-report=term-missing
 pre-commit run --all-files
 ```
 
-Every check must pass. Then re-run `sync_report.py` (Step 1): every operator of the run must show `UP_TO_DATE`.
+Every check must pass. Then re-run `sync_report.py` (Step 1): every operator whose rule was created or updated in
+this run must show `UP_TO_DATE`. Operators that got no rule (still `NEW`) or were skipped (`MULTI_KCS`) keep their
+status; they are reported in Step 8, not treated as a failure here.
 
 ## Step 8: final summary (once, after all operators of the run are done)
 
@@ -590,6 +593,6 @@ and what exactly makes it so (for example "audit log scan", "creates a test CR")
 - [ ] Docstring lists the commands run and left out
 - [ ] No KCS in `links`; no Confluence page created (that happens before release)
 - [ ] Tests: prerequisites, passed, failed per confirming command, warnings, unexpected output
-- [ ] pytest, coverage and pre-commit pass; `sync_report.py` shows `UP_TO_DATE`
+- [ ] pytest, coverage and pre-commit pass; `sync_report.py` shows `UP_TO_DATE` for every rule created or updated
 - [ ] Step 8 summary written
 - [ ] Commit, push and PR each done only after the user said yes; Jira comment only with a ticket and approval

@@ -55,7 +55,7 @@ class OlmCrdAccessRule(OrchestratorRule):
             per release stream. Versions below the first fixed version of their stream are not fixed yet, so the
             rule is not applicable to them.
         kcs_sources (dict): Troubleshooting KCS ID -> last-modified timestamp of the revision the logic is based on.
-            The rule's links are built from it, so don't repeat the KCS URLs in ``links``.
+            The KCS URLs are shown in the failure message only, never in the rule's ``links``.
 
     Rule-specific attributes:
         fix_summary (str): One short sentence on what the fix now refuses or ignores, shown with every finding.
@@ -90,12 +90,6 @@ class OlmCrdAccessRule(OrchestratorRule):
         cls.operator_display_name = data["display_name"]
         cls.affected_versions = data["affected_versions"]
         cls.kcs_sources = data["kcs_sources"]
-
-    @classmethod
-    def get_links(cls) -> list:
-        """Links to every KCS in ``kcs_sources``, then any extra ``links``."""
-        kcs_links = [KCS_URL_TEMPLATE.format(kcs_id=kcs_id) for kcs_id in cls.kcs_sources]
-        return kcs_links + (cls.links or [])
 
     @classmethod
     def get_version_ranges(cls) -> list[tuple[str, str]]:

@@ -54,9 +54,9 @@ TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
 
 @pytest.mark.parametrize("rule_class", ALL_RULES)
 def test_olm_operators_rules_have_kcs_traceability(rule_class):
-    """Every rule records the KCS revisions (UTC YYYY-MM-DDTHH:MM:SSZ); links are built from kcs_sources."""
+    """Every rule records the KCS revisions (UTC YYYY-MM-DDTHH:MM:SSZ); the KCS is never one of the rule's links."""
     assert rule_class.kcs_sources
     for kcs_id, kcs_date in rule_class.kcs_sources.items():
         assert kcs_id.isdigit()
         assert TIMESTAMP.fullmatch(kcs_date)
-        assert f"https://access.redhat.com/kb/{kcs_id}" in rule_class.get_links()
+        assert not any(kcs_id in link for link in rule_class.get_links())
